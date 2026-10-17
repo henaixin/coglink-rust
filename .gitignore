@@ -1,0 +1,45 @@
+# 构建产物
+dist/
+build/
+bin/
+*.exe
+*.tar.gz
+
+# Go
+*.test
+*.out
+
+# Node
+node_modules/
+package-lock.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 敏感文件
+.env
+*.key
+*.pem
+secrets*
+
+# 缓存与日志
+*.log
+*.tmp
+.cache/
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# 沙盒内容默认忽略（原型不入库）
+sandboxes/*
+!sandboxes/.gitkeep
+
+# products/ 下每个产品是独立 git 仓库，顶层不跟踪
+products/*/
+!products/.gitkeep

@@ -36,9 +36,10 @@ secrets*
 *.swp
 .DS_Store
 
-# 沙盒内容默认忽略（原型不入库）
+# 沙盒内容默认忽略，但保留目录说明
 sandboxes/*
 !sandboxes/.gitkeep
+!sandboxes/README.md
 
 # products/ 下每个产品是独立 git 仓库，顶层不跟踪
 products/*/

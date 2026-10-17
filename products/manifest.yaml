@@ -1,0 +1,8 @@
+products:
+  - name: coglink
+    path: products/coglink
+    status: released
+    repository: independent-git
+    build: products/coglink/scripts/build.sh
+    release: products/coglink/scripts/release.sh
+    delivery: /home/corerain/env/Corerain/33-远程运维agent工具/

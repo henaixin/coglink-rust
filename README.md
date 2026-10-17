@@ -4,11 +4,12 @@
 
 ```
 DevForge/
-├── README.md          本文件：环境总览与产品索引
+├── README.md          本文件：工作区总览与入口
 ├── .gitignore         通用忽略规则
 ├── .pi/               Pi Agent 全局配置（可选）
-├── shared/            公共复用组件
-├── products/          所有独立产品
+├── shared/             公共复用组件
+├── skills/             工作区级 Agent Skill
+├── products/           所有独立产品
 ├── sandboxes/         临时实验，一次性原型
 ├── docs/              整体架构文档
 └── infra/             本地基础设施配置
@@ -38,9 +39,9 @@ DevForge/
 
 | 产品 | 目录 | 定位 | 状态 |
 |---|---|---|---|
-| **CogLink** | [`products/coglink/`](products/coglink/) | 跨局域网远程运维 + 知识库同步（LanJumpbox + VaultRelay 合并） | 🚧 迁移中 |
+| **CogLink** | [`products/coglink/`](products/coglink/) | 跨局域网远程运维 + 知识库同步（LanJumpbox + VaultRelay 合并） | `released` |
 
-> 新产品加入时：在 `products/` 下建目录，然后**更新这张表**。
+> 完整产品清单和状态以 [`docs/产品索引.md`](docs/产品索引.md) 为准。新增产品时，同时更新产品清单和 `products/manifest.yaml`。
 
 ---
 
@@ -94,18 +95,14 @@ Corerain/33-远程运维agent工具/  ← 只放成品，供分发
 
 **统一前缀规则**（自 CogLink 起）：交付包以产品名开头。
 
-```
-coglink-ljb-server
-coglink-ljb-client-pi
-coglink-ljb-client-workbuddy
-coglink-ljb-aect
-coglink-ljb-kb
-coglink-vr-main
-coglink-vr-node
-```
+CogLink 当前交付包：
 
-- `ljb` = LanJumpbox 模块
-- `vr` = VaultRelay 模块
+```
+coglink-client-workbuddy
+coglink-client-pi
+coglink-aect-client
+coglink-server
+```
 
 ---
 

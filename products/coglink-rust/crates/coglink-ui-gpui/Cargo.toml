@@ -9,3 +9,8 @@ workspace = true
 
 [dependencies]
 tokio.workspace = true
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", package = "gpui_platform" }
+
+[package.metadata.coglink]
+gpui_revision = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9"

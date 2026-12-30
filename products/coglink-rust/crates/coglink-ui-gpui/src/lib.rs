@@ -5,8 +5,12 @@
 //! makes the model usable by a GPUI view without tying the controller to GPUI's
 //! executor.
 
+use gpui::{App, Context, Render, Window, WindowOptions, div, prelude::*, rgb};
+use gpui_platform::application;
 use std::collections::VecDeque;
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, oneshot};
 
 pub const CRATE_NAME: &str = "coglink-ui-gpui";
 pub const MAX_TASK_LOG_ENTRIES: usize = 500;
@@ -38,6 +42,17 @@ pub enum EnrollmentError {
     MissingCenterUrl,
     MissingEnrollmentToken,
     MissingDeviceName,
+}
+
+impl std::fmt::Display for EnrollmentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::MissingCenterUrl => "Center URL is required",
+            Self::MissingEnrollmentToken => "Enrollment token is required",
+            Self::MissingDeviceName => "Device name is required",
+        };
+        formatter.write_str(message)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +119,7 @@ impl TokioController {
         Self { command_tx }
     }
 
-    pub async fn send(&self, command: ControllerCommand) -> Result<(), ControllerClosed> {
+    async fn send(&self, command: ControllerCommand) -> Result<(), ControllerClosed> {
         self.command_tx
             .send(command)
             .await
@@ -135,6 +150,60 @@ impl TokioController {
             task_id: task_id.into(),
         })
         .await
+    }
+}
+
+/// Owns the Tokio runtime used by the Edge controller. Dropping or stopping
+/// this value shuts down the command loop before the GPUI window is released.
+pub struct ControllerRuntime {
+    runtime: Option<Runtime>,
+    shutdown: Option<oneshot::Sender<()>>,
+    controller: TokioController,
+}
+
+impl ControllerRuntime {
+    pub fn start() -> Result<Self, std::io::Error> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let (command_tx, mut command_rx) = mpsc::channel(32);
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    command = command_rx.recv() => {
+                        if command.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            runtime: Some(runtime),
+            shutdown: Some(shutdown),
+            controller: TokioController::new(command_tx),
+        })
+    }
+
+    pub fn controller(&self) -> TokioController {
+        self.controller.clone()
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
+}
+
+impl Drop for ControllerRuntime {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -178,22 +247,62 @@ impl EdgeUiState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct EnrollmentPage {
     pub center_url: String,
     pub enrollment_token: String,
     pub device_name: String,
     pub submitting: bool,
     pub error: Option<String>,
+    pub center_url_error: Option<String>,
+    pub enrollment_token_error: Option<String>,
+    pub device_name_error: Option<String>,
 }
 
 impl EnrollmentPage {
+    pub fn validate(&mut self) -> Result<EnrollmentRequest, EnrollmentError> {
+        self.center_url_error = None;
+        self.enrollment_token_error = None;
+        self.device_name_error = None;
+        let request = self.request();
+        match request.validate() {
+            Ok(()) => Ok(request),
+            Err(error) => {
+                let message = error.to_string();
+                match error {
+                    EnrollmentError::MissingCenterUrl => self.center_url_error = Some(message),
+                    EnrollmentError::MissingEnrollmentToken => {
+                        self.enrollment_token_error = Some(message)
+                    }
+                    EnrollmentError::MissingDeviceName => self.device_name_error = Some(message),
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub fn request(&self) -> EnrollmentRequest {
         EnrollmentRequest {
             center_url: self.center_url.clone(),
             enrollment_token: self.enrollment_token.clone(),
             device_name: self.device_name.clone(),
         }
+    }
+}
+
+impl std::fmt::Debug for EnrollmentPage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EnrollmentPage")
+            .field("center_url", &self.center_url)
+            .field("enrollment_token", &"[REDACTED]")
+            .field("device_name", &self.device_name)
+            .field("submitting", &self.submitting)
+            .field("error", &self.error)
+            .field("center_url_error", &self.center_url_error)
+            .field("enrollment_token_error", &self.enrollment_token_error)
+            .field("device_name_error", &self.device_name_error)
+            .finish()
     }
 }
 
@@ -232,6 +341,124 @@ impl TaskLogPage {
         }
         self.entries.push_back(entry);
     }
+}
+
+/// The four-page Edge window. Each page is deliberately rendered as a small
+/// card so the data model remains easy to bind to richer GPUI controls later.
+pub struct EdgeDashboard {
+    pub state: EdgeUiState,
+    controller_runtime: Option<ControllerRuntime>,
+}
+
+impl EdgeDashboard {
+    pub fn new(controller_runtime: ControllerRuntime) -> Self {
+        Self {
+            state: EdgeUiState::default(),
+            controller_runtime: Some(controller_runtime),
+        }
+    }
+
+    pub fn stop_controller(&mut self) {
+        if let Some(runtime) = self.controller_runtime.as_mut() {
+            runtime.stop();
+        }
+        self.controller_runtime = None;
+    }
+
+    fn card(title: &'static str, body: impl Into<gpui::SharedString>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0xd6d9e0))
+            .bg(rgb(0xffffff))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(body.into())
+    }
+}
+
+impl Render for EdgeDashboard {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let device = self
+            .state
+            .device
+            .info
+            .as_ref()
+            .map(|info| format!("{} · {} · {}", info.name, info.platform, info.device_id))
+            .unwrap_or_else(|| "No device enrolled".into());
+        let logs = self.state.task_log.entries().count();
+        let enrollment = &self.state.enrollment;
+        let enrollment_body = format!(
+            "Center URL: {}{}\nEnrollment token: {}{}\nDevice name: {}{}",
+            enrollment.center_url,
+            field_error(enrollment.center_url_error.as_deref()),
+            if enrollment.enrollment_token.is_empty() {
+                "missing"
+            } else {
+                "provided"
+            },
+            field_error(enrollment.enrollment_token_error.as_deref()),
+            enrollment.device_name,
+            field_error(enrollment.device_name_error.as_deref()),
+        );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_6()
+            .bg(rgb(0xf3f5f8))
+            .text_color(rgb(0x20242b))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Coglink Edge"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(Self::card("首次登记", enrollment_body))
+                    .child(Self::card(
+                        "连接状态",
+                        format!("{:?}", self.state.connection.status),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(Self::card("设备信息", device))
+                    .child(Self::card("任务日志", format!("{} 条日志", logs))),
+            )
+    }
+}
+
+fn field_error(error: Option<&str>) -> String {
+    error
+        .map(|error| format!(" [error: {error}]"))
+        .unwrap_or_default()
+}
+
+/// Start the native GPUI application and stop the Tokio controller when its
+/// only window closes.
+pub fn run_edge_ui(controller_runtime: ControllerRuntime) {
+    application().run(move |cx: &mut App| {
+        let dashboard = cx.new(|_| EdgeDashboard::new(controller_runtime));
+        let dashboard_on_close = dashboard.clone();
+        let _window_closed_subscription = cx.on_window_closed(move |cx, _window_id| {
+            dashboard_on_close.update(cx, |dashboard, _| dashboard.stop_controller());
+            cx.quit();
+        });
+        cx.open_window(WindowOptions::default(), move |_, _| dashboard.clone())
+            .detach_and_log_err(cx);
+        cx.activate(true);
+    });
 }
 
 #[cfg(test)]
@@ -307,5 +534,38 @@ mod tests {
             log.entries().next().map(|entry| entry.task_id.as_str()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn enrollment_page_exposes_field_errors_without_logging_token() {
+        let mut page = EnrollmentPage {
+            center_url: "https://center.example".into(),
+            enrollment_token: "secret-token".into(),
+            device_name: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(page.validate(), Err(EnrollmentError::MissingDeviceName));
+        assert_eq!(
+            page.device_name_error.as_deref(),
+            Some("Device name is required")
+        );
+        assert!(!format!("{page:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn controller_runtime_can_stop_command_loop() {
+        let mut runtime = ControllerRuntime::start().expect("runtime");
+        let controller = runtime.controller();
+        runtime.stop();
+        let check = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        check.block_on(async {
+            assert_eq!(
+                controller.connect().await,
+                Err(ControllerClosed::ChannelClosed)
+            );
+        });
     }
 }

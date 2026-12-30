@@ -1,6 +1,6 @@
 //! Action contracts shared by Edge and Client.
 
-use coglink_plink::{SerialCommand, verify_cached};
+use coglink_plink::{PLINK_BINARY_SHA256, PLINK_VERSION, SerialCommand, verify_cached};
 use std::path::PathBuf;
 
 pub const CRATE_NAME: &str = "coglink-actions";
@@ -65,7 +65,9 @@ fn valid_serial_port(port: &str) -> bool {
     if port.is_empty() || port.contains("..") {
         return false;
     }
-    if port.len() >= 4 && port[..3].eq_ignore_ascii_case("COM") {
+    if let Some(prefix) = port.get(..3)
+        && prefix.eq_ignore_ascii_case("COM")
+    {
         let number = &port[3..];
         return !number.is_empty() && number.chars().all(|character| character.is_ascii_digit());
     }
@@ -88,10 +90,19 @@ pub fn execute_serial(
         .parent()
         .and_then(|directory| directory.file_name())
         .and_then(|name| name.to_str())
-        .filter(|name| {
-            name.len() == 64 && name.chars().all(|character| character.is_ascii_hexdigit())
-        })
+        .filter(|name| *name == PLINK_BINARY_SHA256)
         .ok_or_else(|| ActionError::Io("serial_exec Plink path has no expected SHA-256".into()))?;
+    let version = executable
+        .parent()
+        .and_then(|directory| directory.parent())
+        .and_then(|directory| directory.file_name())
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ActionError::Io("serial_exec Plink path has no version directory".into()))?;
+    if version != PLINK_VERSION {
+        return Err(ActionError::Io(
+            "serial_exec Plink version is not trusted".into(),
+        ));
+    }
     verify_cached(&executable, expected_sha256).map_err(|error| {
         ActionError::Io(format!("serial_exec Plink integrity check failed: {error}"))
     })?;
@@ -140,6 +151,11 @@ pub fn execute_serial_verified(
     if !cfg!(windows) {
         return Err(ActionError::Unsupported);
     }
+    if expected_sha256 != PLINK_BINARY_SHA256 {
+        return Err(ActionError::Io(
+            "serial_exec expected SHA-256 is not trusted".into(),
+        ));
+    }
     verify_cached(&executable, expected_sha256).map_err(|error| {
         ActionError::Io(format!("serial_exec Plink integrity check failed: {error}"))
     })?;
@@ -161,6 +177,12 @@ mod tests {
             Err(ActionError::InvalidParams(_))
         ));
         for port in ["../COM3", "COM3/../../etc", "not-a-port", "COM3 extra"] {
+            assert!(matches!(
+                parse_serial_params(port, 115200, b""),
+                Err(ActionError::InvalidParams(_))
+            ));
+        }
+        for port in ["C😀x", "😀😀"] {
             assert!(matches!(
                 parse_serial_params(port, 115200, b""),
                 Err(ActionError::InvalidParams(_))

@@ -1,0 +1,23 @@
+version: 1
+
+server:
+  host: 0.0.0.0
+  port: 8181
+  public_url: https://__COGLINK_DOMAIN__
+
+database:
+  url: postgres://coglink:__POSTGRES_PASSWORD__@postgres:5432/coglink
+  min_connections: 4
+  max_connections: 32
+  acquire_timeout_ms: 3000
+
+security:
+  session_secret: __COGLINK_SESSION_SECRET__
+
+knowledge:
+  embedding_model: coglink-embedding
+  embedding_model_revision: v1
+  embedding_dim: 1536
+  vector_format: f32le
+  sqlite_vec_version: pinned
+  tokenizer_version: fts5-cjk-v1

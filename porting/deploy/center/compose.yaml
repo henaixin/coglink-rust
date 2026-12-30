@@ -1,0 +1,88 @@
+name: ${COMPOSE_PROJECT_NAME:-coglink-center}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:?POSTGRES_IMAGE is required}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-coglink}
+      POSTGRES_USER: ${POSTGRES_USER:-coglink}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - coglink-center-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  center-migrate:
+    image: ${COGLINK_CENTER_IMAGE:?COGLINK_CENTER_IMAGE is required}:${COGLINK_CENTER_VERSION:?COGLINK_CENTER_VERSION is required}
+    profiles: [tools]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      COGLINK_CONFIG: /etc/coglink/center.yaml
+      DATABASE_URL: postgres://${POSTGRES_USER:-coglink}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-coglink}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./config/center.yaml:/etc/coglink/center.yaml:ro
+      - center_data:/var/lib/coglink
+    command: ["coglink-center", "db", "upgrade", "--config", "/etc/coglink/center.yaml"]
+
+  center:
+    image: ${COGLINK_CENTER_IMAGE:?COGLINK_CENTER_IMAGE is required}:${COGLINK_CENTER_VERSION:?COGLINK_CENTER_VERSION is required}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      COGLINK_CONFIG: /etc/coglink/center.yaml
+      DATABASE_URL: postgres://${POSTGRES_USER:-coglink}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-coglink}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./config/center.yaml:/etc/coglink/center.yaml:ro
+      - center_data:/var/lib/coglink
+    expose:
+      - "8181"
+    command: ["coglink-center", "run", "--config", "/etc/coglink/center.yaml"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O - http://127.0.0.1:8181/readyz >/dev/null 2>&1
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  caddy:
+    image: ${CADDY_IMAGE:?CADDY_IMAGE is required}
+    restart: unless-stopped
+    depends_on:
+      center:
+        condition: service_healthy
+    environment:
+      COGLINK_DOMAIN: ${COGLINK_DOMAIN:?COGLINK_DOMAIN is required}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  coglink-center-postgres:
+    name: ${POSTGRES_VOLUME_NAME:-coglink-center-postgres}
+  center_data:
+    name: ${CENTER_DATA_VOLUME_NAME:-coglink-center-data}
+  caddy_data:
+    name: ${CADDY_DATA_VOLUME_NAME:-coglink-center-caddy-data}
+  caddy_config:
+    name: ${CADDY_CONFIG_VOLUME_NAME:-coglink-center-caddy-config}

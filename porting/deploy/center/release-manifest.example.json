@@ -1,0 +1,23 @@
+{
+  "schema": "coglink.release/v1",
+  "release_version": "1.0.0",
+  "change_kind": "compatible",
+  "components": {
+    "center": {
+      "version": "1.0.0",
+      "image": "ghcr.io/henaixin/coglink-center:1.0.0"
+    },
+    "client": {
+      "version": "1.0.0",
+      "center_bound": ">=1.0.0,<1.1.0"
+    },
+    "edge": {
+      "version": "1.0.0",
+      "center_bound": ">=1.0.0,<1.1.0"
+    }
+  },
+  "platform_images": {
+    "caddy": "caddy:2.11.9-alpine",
+    "postgres": "postgres:19.0-alpine"
+  }
+}

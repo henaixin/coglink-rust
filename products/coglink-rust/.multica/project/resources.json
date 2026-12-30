@@ -1,0 +1,24 @@
+{
+  "project_id": "3a11665c-1a38-4c7b-83e4-69abea7849a6",
+  "project_title": "coglink-rust",
+  "project_description": "使用rust重写，center 改为PostgreSQL，代理改为Caddy",
+  "resources": [
+    {
+      "id": "7fd5c30f-4012-4163-a40c-74f235059810",
+      "resource_type": "github_repo",
+      "resource_ref": {
+        "url": "https://github.com/henaixin/coglink-rust.git"
+      }
+    },
+    {
+      "id": "1c13bcd7-c2e7-4fde-9096-349784ce3f72",
+      "resource_type": "local_directory",
+      "resource_ref": {
+        "label": "coglink-rust",
+        "daemon_id": "01a25a2c-f379-7b59-8037-20fa6be08b7e",
+        "local_path": "/home/corerain/env/DevForge/products/coglink-rust",
+        "execution_mode": "worktree"
+      }
+    }
+  ]
+}

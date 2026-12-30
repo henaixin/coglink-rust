@@ -1,8 +1,15 @@
 [package]
 name = "coglink-plink"
+build = "build.rs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+sha2.workspace = true
+
+[build-dependencies]
+sha2.workspace = true

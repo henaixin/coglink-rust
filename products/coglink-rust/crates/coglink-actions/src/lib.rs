@@ -1,6 +1,6 @@
 //! Action contracts shared by Edge and Client.
 
-use coglink_plink::SerialCommand;
+use coglink_plink::{SerialCommand, verify_cached};
 use std::path::PathBuf;
 
 pub const CRATE_NAME: &str = "coglink-actions";
@@ -67,9 +67,21 @@ pub fn execute_serial(
     executable: impl Into<PathBuf>,
     params: &SerialExecParams,
 ) -> Result<ActionResult, ActionError> {
+    let executable = executable.into();
     if !cfg!(windows) {
         return Err(ActionError::Unsupported);
     }
+    let expected_sha256 = executable
+        .parent()
+        .and_then(|directory| directory.file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            name.len() == 64 && name.chars().all(|character| character.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| ActionError::Io("serial_exec Plink path has no expected SHA-256".into()))?;
+    verify_cached(&executable, expected_sha256).map_err(|error| {
+        ActionError::Io(format!("serial_exec Plink integrity check failed: {error}"))
+    })?;
     let command = serial_command(executable, params);
     let mut child = std::process::Command::new(command.executable)
         .args(command.args)
@@ -94,11 +106,28 @@ pub fn execute_serial(
 
 /// Capabilities advertised in the WebSocket register message.
 pub fn capabilities() -> Vec<String> {
-    let mut values = vec![SERIAL_EXEC.to_owned()];
-    values.push(format!("serial_exec={}", cfg!(windows)));
+    let mut values = Vec::new();
+    if cfg!(windows) {
+        values.push(SERIAL_EXEC.to_owned());
+        values.push("serial_exec=true".into());
+    } else {
+        values.push("serial_exec=false".into());
+    }
     values.push(format!("os={}", std::env::consts::OS));
     values.push(format!("arch={}", std::env::consts::ARCH));
     values
+}
+
+pub fn execute_serial_verified(
+    executable: impl Into<PathBuf>,
+    expected_sha256: &str,
+    params: &SerialExecParams,
+) -> Result<ActionResult, ActionError> {
+    let executable = executable.into();
+    verify_cached(&executable, expected_sha256).map_err(|error| {
+        ActionError::Io(format!("serial_exec Plink integrity check failed: {error}"))
+    })?;
+    execute_serial(executable, params)
 }
 
 #[cfg(test)]

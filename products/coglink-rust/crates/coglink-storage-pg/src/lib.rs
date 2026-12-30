@@ -4,7 +4,7 @@
 //! one transaction. Dynamic SQL keeps builds independent of a development DB.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Row as SqliteRow};
+use rusqlite::{Connection, Row as SqliteRow, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -268,6 +268,32 @@ pub struct KnowledgeRepository<'a> {
 impl KnowledgeRepository<'_> {
     pub async fn upsert_chunk(&self, chunk: &KnowledgeChunk) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("LOCK TABLE knowledge.change_log IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let current_revision: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(revision), 0) FROM knowledge.change_log")
+                .fetch_one(&mut *tx)
+                .await?;
+        if chunk.revision <= current_revision {
+            return Err(sqlx::Error::Protocol(format!(
+                "knowledge revision {} is not greater than current revision {}",
+                chunk.revision, current_revision
+            )));
+        }
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM knowledge.chunks WHERE center_id = $1 FOR UPDATE",
+        )
+        .bind(&chunk.center_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let operation = if chunk.deleted {
+            "delete"
+        } else if existing.is_some() {
+            "update"
+        } else {
+            "add"
+        };
         sqlx::query(
             "INSERT INTO knowledge.chunks (
                 center_id, title, content, service, error_code, version, metadata,
@@ -305,7 +331,7 @@ impl KnowledgeRepository<'_> {
         )
         .bind(chunk.revision)
         .bind(&chunk.center_id)
-        .bind(if chunk.deleted { "delete" } else { "update" })
+        .bind(operation)
         .bind(serde_json::to_value(chunk).map_err(|e| sqlx::Error::Protocol(e.to_string()))?)
         .execute(&mut *tx)
         .await?;
@@ -382,7 +408,16 @@ impl From<sqlx::Error> for ImportError {
 struct LegacyRecord {
     table: String,
     columns: Vec<String>,
-    values: Vec<Vec<Option<String>>>,
+    values: Vec<Vec<LegacyValue>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum LegacyValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
 }
 
 fn read_legacy_rows(path: &Path) -> Result<Vec<LegacyRecord>, rusqlite::Error> {
@@ -415,12 +450,15 @@ fn read_legacy_rows(path: &Path) -> Result<Vec<LegacyRecord>, rusqlite::Error> {
     Ok(records)
 }
 
-fn read_sqlite_row(
-    row: &SqliteRow<'_>,
-    count: usize,
-) -> Result<Vec<Option<String>>, rusqlite::Error> {
+fn read_sqlite_row(row: &SqliteRow<'_>, count: usize) -> Result<Vec<LegacyValue>, rusqlite::Error> {
     (0..count)
-        .map(|index| row.get::<usize, Option<String>>(index))
+        .map(|index| match row.get_ref(index)? {
+            ValueRef::Null => Ok(LegacyValue::Null),
+            ValueRef::Integer(value) => Ok(LegacyValue::Integer(value)),
+            ValueRef::Real(value) => Ok(LegacyValue::Real(value)),
+            ValueRef::Text(value) => Ok(LegacyValue::Text(String::from_utf8_lossy(value).into())),
+            ValueRef::Blob(value) => Ok(LegacyValue::Blob(value.to_vec())),
+        })
         .collect()
 }
 
@@ -428,55 +466,245 @@ async fn insert_legacy_record(
     tx: &mut Transaction<'_, Postgres>,
     record: &LegacyRecord,
 ) -> Result<u64, sqlx::Error> {
-    let target = match record.table.as_str() {
-        "admin_user" => "admin.user",
-        "admin_session" => "admin.session",
-        "admin_token" => "admin.token",
-        "admin_audit" => "admin.audit",
-        "principal" => "forward.principal",
-        "edge_enroll_token" => "forward.edge_enroll_token",
-        "edge_enroll_event" => "forward.edge_enroll_event",
-        "task" => "forward.task",
-        "task_event" => "forward.task_event",
-        "task_output" => "forward.task_output",
-        "kb_blob" => "knowledge.blob",
-        "kb_release" => "knowledge.release",
-        "kb_release_file" => "knowledge.release_file",
-        "kb_submission" => "knowledge.submission",
-        "kb_node" => "knowledge.node",
-        "kb_sync_event" => "knowledge.sync_event",
-        _ => return Ok(0),
-    };
-    if record.columns.is_empty() || record.values.is_empty() {
-        return Ok(0);
-    }
-    let columns = record
-        .columns
-        .iter()
-        .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
-        .collect::<Vec<_>>();
-    let placeholders = (1..=record.columns.len())
-        .map(|index| format!("${index}"))
-        .collect::<Vec<_>>();
-    let sql = format!(
-        "INSERT INTO {target} ({}) VALUES ({}) ON CONFLICT DO NOTHING",
-        columns.join(", "),
-        placeholders.join(", ")
-    );
     let mut inserted = 0;
-    for values in &record.values {
-        let mut query = sqlx::query(&sql);
-        for value in values {
-            query = query.bind(value);
-        }
-        inserted += query.execute(&mut **tx).await?.rows_affected();
+    for row in &record.values {
+        let count = match record.table.as_str() {
+            "admin_user" => import_admin_user(tx, record, row).await?,
+            "admin_session" => import_admin_session(tx, record, row).await?,
+            "admin_token" => import_admin_token(tx, record, row).await?,
+            "admin_audit" => import_admin_audit(tx, record, row).await?,
+            "principal" => import_principal(tx, record, row).await?,
+            "edge_enroll_token" => import_enroll_token(tx, record, row).await?,
+            "edge_enroll_event" => import_enroll_event(tx, record, row).await?,
+            _ => 0,
+        };
+        inserted += count;
     }
     Ok(inserted)
 }
 
+fn value<'a>(
+    record: &'a LegacyRecord,
+    row: &'a [LegacyValue],
+    column: &str,
+) -> Option<&'a LegacyValue> {
+    record
+        .columns
+        .iter()
+        .position(|name| name == column)
+        .and_then(|index| row.get(index))
+}
+
+fn text(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> Option<String> {
+    match value(record, row, column) {
+        Some(LegacyValue::Text(value)) => Some(value.clone()),
+        Some(LegacyValue::Integer(value)) => Some(value.to_string()),
+        Some(LegacyValue::Real(value)) => Some(value.to_string()),
+        Some(LegacyValue::Blob(value)) => Some(String::from_utf8_lossy(value).into()),
+        _ => None,
+    }
+}
+
+fn required_text(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> String {
+    text(record, row, column).unwrap_or_default()
+}
+
+fn bool_value(record: &LegacyRecord, row: &[LegacyValue], column: &str, default: bool) -> bool {
+    match value(record, row, column) {
+        Some(LegacyValue::Integer(value)) => *value != 0,
+        Some(LegacyValue::Text(value)) => matches!(value.as_str(), "1" | "true" | "TRUE"),
+        _ => default,
+    }
+}
+
+fn timestamp(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> Option<DateTime<Utc>> {
+    text(record, row, column).and_then(|value| {
+        DateTime::parse_from_rfc3339(&value)
+            .ok()
+            .map(|value| value.with_timezone(&Utc))
+    })
+}
+
+fn json_value(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> Value {
+    text(record, row, column)
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+}
+
+async fn import_admin_user(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &LegacyRecord,
+    row: &[LegacyValue],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO admin.user (user_id,email,password_hash,display_name,role,disabled,created_at,updated_at)
+         VALUES ($1,$2,$3,$2,$4,$5,$6,$6) ON CONFLICT DO NOTHING",
+    )
+    .bind(required_text(record, row, "user_id"))
+    .bind(required_text(record, row, "username"))
+    .bind(required_text(record, row, "password_hash"))
+    .bind(required_text(record, row, "role"))
+    .bind(!bool_value(record, row, "enabled", true))
+    .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn import_admin_session(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &LegacyRecord,
+    row: &[LegacyValue],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO admin.session (session_id,user_id,csrf_hash,expires_at,created_at,last_seen_at,ip,user_agent)
+         VALUES ($1,$2,$3,$4,$5,$5,$6,$7) ON CONFLICT DO NOTHING",
+    )
+    .bind(required_text(record, row, "session_hash"))
+    .bind(required_text(record, row, "user_id"))
+    .bind(required_text(record, row, "csrf_hash"))
+    .bind(timestamp(record, row, "expires_at").unwrap_or_else(Utc::now))
+    .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
+    .bind(text(record, row, "ip"))
+    .bind(text(record, row, "user_agent"))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn import_admin_token(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &LegacyRecord,
+    row: &[LegacyValue],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO admin.token (token_id,name,token_hash,scopes,role,enabled,last_used_at,created_at,revoked_at)
+         VALUES ($1,$2,$3,'[]',$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",
+    )
+    .bind(required_text(record, row, "token_id"))
+    .bind(required_text(record, row, "name"))
+    .bind(required_text(record, row, "token_hash"))
+    .bind(required_text(record, row, "role"))
+    .bind(bool_value(record, row, "enabled", true))
+    .bind(timestamp(record, row, "last_used_at"))
+    .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
+    .bind(timestamp(record, row, "revoked_at"))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn import_admin_audit(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &LegacyRecord,
+    row: &[LegacyValue],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO admin.audit
+         (audit_id,actor_type,actor_id,action,resource_type,resource_id,request_id,ip,result,error_code,detail_json,operation,resource,metadata,created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$4,$5,$11,$12) ON CONFLICT DO NOTHING",
+    )
+    .bind(required_text(record, row, "audit_id"))
+    .bind(required_text(record, row, "actor_type"))
+    .bind(required_text(record, row, "actor_id"))
+    .bind(required_text(record, row, "action"))
+    .bind(required_text(record, row, "resource_type"))
+    .bind(text(record, row, "resource_id"))
+    .bind(required_text(record, row, "request_id"))
+    .bind(text(record, row, "ip"))
+    .bind(required_text(record, row, "result"))
+    .bind(text(record, row, "error_code"))
+    .bind(json_value(record, row, "detail_json"))
+    .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn import_principal(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &LegacyRecord,
+    row: &[LegacyValue],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO forward.principal
+         (principal_id,role,entity_id,device_code,install_id,superseded_by,name,secret_hash,enabled,capabilities_json,client_version,reenroll_required_at,purged_at,purge_reason,evicted_by_device_id,kind,metadata,created_at,last_seen_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$2,'{}',$16,$17) ON CONFLICT DO NOTHING",
+    )
+    .bind(required_text(record, row, "principal_id"))
+    .bind(required_text(record, row, "role"))
+    .bind(required_text(record, row, "entity_id"))
+    .bind(text(record, row, "device_code"))
+    .bind(text(record, row, "install_id"))
+    .bind(text(record, row, "superseded_by"))
+    .bind(text(record, row, "name"))
+    .bind(required_text(record, row, "secret_hash"))
+    .bind(bool_value(record, row, "enabled", true))
+    .bind(json_value(record, row, "capabilities_json"))
+    .bind(text(record, row, "client_version"))
+    .bind(timestamp(record, row, "reenroll_required_at"))
+    .bind(timestamp(record, row, "purged_at"))
+    .bind(text(record, row, "purge_reason"))
+    .bind(text(record, row, "evicted_by_device_id"))
+    .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
+    .bind(timestamp(record, row, "last_seen_at"))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn import_enroll_token(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &LegacyRecord,
+    row: &[LegacyValue],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO forward.edge_enroll_token
+         (enroll_id,token_hash,batch_label,enabled,max_uses,used_count,expires_at,created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",
+    )
+    .bind(required_text(record, row, "enroll_id"))
+    .bind(required_text(record, row, "token_hash"))
+    .bind(text(record, row, "batch_label"))
+    .bind(bool_value(record, row, "enabled", true))
+    .bind(text(record, row, "max_uses").and_then(|value| value.parse::<i32>().ok()))
+    .bind(
+        text(record, row, "used_count")
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or_default(),
+    )
+    .bind(timestamp(record, row, "expires_at"))
+    .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn import_enroll_event(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &LegacyRecord,
+    row: &[LegacyValue],
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO forward.edge_enroll_event
+         (token_id,enroll_id,device_id,install_id,result,client_ip,client_version,created_at)
+         VALUES ($1,$1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+    )
+    .bind(required_text(record, row, "enroll_id"))
+    .bind(required_text(record, row, "device_id"))
+    .bind(required_text(record, row, "install_id"))
+    .bind(required_text(record, row, "result"))
+    .bind(text(record, row, "client_ip"))
+    .bind(text(record, row, "client_version"))
+    .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MIGRATION_0001, read_legacy_rows};
+    use super::{LegacyValue, MIGRATION_0001, read_legacy_rows};
     use rusqlite::Connection;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -507,7 +735,7 @@ mod tests {
         let connection = Connection::open(&path).expect("open sqlite database");
         connection
             .execute_batch(
-                "CREATE TABLE task (task_id TEXT, status TEXT, result TEXT); INSERT INTO task VALUES ('t1', 'succeeded', NULL);",
+                "CREATE TABLE task (task_id TEXT, status TEXT, result TEXT, enabled INTEGER); INSERT INTO task VALUES ('t1', 'succeeded', NULL, 1);",
             )
             .expect("create legacy table");
         drop(connection);
@@ -517,10 +745,15 @@ mod tests {
             .iter()
             .find(|record| record.table == "task")
             .expect("task table");
-        assert_eq!(task.columns, ["task_id", "status", "result"]);
+        assert_eq!(task.columns, ["task_id", "status", "result", "enabled"]);
         assert_eq!(
             task.values,
-            vec![vec![Some("t1".into()), Some("succeeded".into()), None]]
+            vec![vec![
+                LegacyValue::Text("t1".into()),
+                LegacyValue::Text("succeeded".into()),
+                LegacyValue::Null,
+                LegacyValue::Integer(1)
+            ]]
         );
         fs::remove_file(path).expect("remove temporary database");
     }

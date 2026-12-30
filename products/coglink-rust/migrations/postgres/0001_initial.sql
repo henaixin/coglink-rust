@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS admin.user (
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     display_name TEXT,
+    role TEXT NOT NULL DEFAULT 'viewer',
     disabled BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -15,49 +16,87 @@ CREATE TABLE IF NOT EXISTS admin.user (
 CREATE TABLE IF NOT EXISTS admin.session (
     session_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES admin.user(user_id) ON DELETE CASCADE,
+    csrf_hash TEXT,
     expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ,
+    ip TEXT,
+    user_agent TEXT,
     revoked_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS admin.token (
     token_id TEXT PRIMARY KEY,
     user_id TEXT REFERENCES admin.user(user_id) ON DELETE SET NULL,
+    name TEXT NOT NULL DEFAULT '',
     token_hash TEXT NOT NULL UNIQUE,
     scopes JSONB NOT NULL DEFAULT '[]',
+    role TEXT NOT NULL DEFAULT 'viewer',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    last_used_at TIMESTAMPTZ,
     expires_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS admin.audit (
-    audit_id BIGSERIAL PRIMARY KEY,
+    audit_id TEXT PRIMARY KEY,
     user_id TEXT,
+    actor_type TEXT,
+    actor_id TEXT,
+    action TEXT,
+    resource_type TEXT,
+    resource_id TEXT,
+    request_id TEXT,
+    ip TEXT,
+    result TEXT,
+    error_code TEXT,
+    detail_json JSONB NOT NULL DEFAULT '{}',
     operation TEXT NOT NULL,
     resource TEXT NOT NULL,
     metadata JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
 CREATE TABLE IF NOT EXISTS forward.principal (
     principal_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'edge',
+    entity_id TEXT NOT NULL DEFAULT '',
+    device_code TEXT,
+    install_id TEXT,
+    superseded_by TEXT,
     name TEXT,
+    secret_hash TEXT NOT NULL DEFAULT '',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    capabilities_json JSONB NOT NULL DEFAULT '[]',
+    client_version TEXT,
+    reenroll_required_at TIMESTAMPTZ,
+    purged_at TIMESTAMPTZ,
+    purge_reason TEXT,
+    evicted_by_device_id TEXT,
+    kind TEXT,
     metadata JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS forward.edge_enroll_token (
-    token_id TEXT PRIMARY KEY,
+    enroll_id TEXT PRIMARY KEY,
+    token_id TEXT,
     token_hash TEXT NOT NULL UNIQUE,
-    principal_id TEXT REFERENCES forward.principal(principal_id) ON DELETE SET NULL,
+    batch_label TEXT,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    max_uses INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
     expires_at TIMESTAMPTZ,
-    used_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS forward.edge_enroll_event (
     event_id BIGSERIAL PRIMARY KEY,
     token_id TEXT,
     device_id TEXT,
-    event_type TEXT NOT NULL,
+    enroll_id TEXT,
+    install_id TEXT,
+    result TEXT,
+    client_ip TEXT,
+    client_version TEXT,
+    event_type TEXT,
     payload JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

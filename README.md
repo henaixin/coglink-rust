@@ -39,7 +39,7 @@ DevForge/
 
 | 产品 | 目录 | 定位 | 状态 |
 |---|---|---|---|
-| **CogLink** | [`products/coglink/`](products/coglink/) | 跨局域网远程运维 + 知识库同步（LanJumpbox + VaultRelay 合并） | `released` |
+| **CogLink** | [`products/coglink/`](products/coglink/) | 跨局域网远程运维 + 知识库同步（LanJumpbox + VaultRelay 合并） | `released` · 4 个交付包 |
 
 > 完整产品清单和状态以 [`docs/产品索引.md`](docs/产品索引.md) 为准。新增产品时，同时更新产品清单和 `products/manifest.yaml`。
 
@@ -99,8 +99,8 @@ CogLink 当前交付包：
 
 ```
 coglink-client-workbuddy
-coglink-client-pi
 coglink-aect-client
+coglink-admin
 coglink-server
 ```
 

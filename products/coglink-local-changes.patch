@@ -1,0 +1,22 @@
+diff --git a/.gitignore b/.gitignore
+index 06073a6..9df3c8c 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -40,3 +40,4 @@ state/
+ *.bak
+ specs/.review-*.md
+ .aider*
++site/
+diff --git a/uv.lock b/uv.lock
+index 0beae8b..aa4b1a6 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -307,7 +307,7 @@ wheels = [
+ 
+ [[package]]
+ name = "coglink"
+-version = "1.4.2.4"
++version = "1.4.2.7"
+ source = { editable = "." }
+ dependencies = [
+     { name = "argon2-cffi" },

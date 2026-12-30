@@ -2,7 +2,15 @@ products:
   - name: coglink
     path: products/coglink
     status: released
+    version: v1.2-2-g0d64e9c
+    commit: 0d64e9c
+    updated: "2026-11-03"
     repository: independent-git
     build: products/coglink/scripts/build.sh
     release: products/coglink/scripts/release.sh
     delivery: /home/corerain/env/Corerain/33-远程运维agent工具/
+    delivery_packs:
+      - coglink-client-workbuddy
+      - coglink-aect-client
+      - coglink-admin
+      - coglink-server

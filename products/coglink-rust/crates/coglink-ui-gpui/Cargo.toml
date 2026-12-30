@@ -10,8 +10,8 @@ workspace = true
 
 [dependencies]
 tokio.workspace = true
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", package = "gpui_platform", features = ["wayland", "x11"] }
+gpui = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
+gpui_platform = { version = "0.3.0", package = "gpui_platform", default-features = false, features = ["wayland", "x11"] }
 
 [package.metadata.coglink]
 gpui_revision = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9"

@@ -23,11 +23,22 @@ pub fn build_manifest() -> &'static str {
     include_str!(concat!(env!("OUT_DIR"), "/coglink-build-manifest.json"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnrollmentRequest {
     pub center_url: String,
     pub enrollment_token: String,
     pub device_name: String,
+}
+
+impl std::fmt::Debug for EnrollmentRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EnrollmentRequest")
+            .field("center_url", &self.center_url)
+            .field("enrollment_token", &"[REDACTED]")
+            .field("device_name", &self.device_name)
+            .finish()
+    }
 }
 
 impl EnrollmentRequest {
@@ -98,13 +109,28 @@ pub struct TaskLogEntry {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ControllerCommand {
     Enroll(EnrollmentRequest),
     Connect,
     Disconnect,
     RefreshDevice,
     CancelTask { task_id: String },
+}
+
+impl std::fmt::Debug for ControllerCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Enroll(request) => formatter.debug_tuple("Enroll").field(request).finish(),
+            Self::Connect => formatter.write_str("Connect"),
+            Self::Disconnect => formatter.write_str("Disconnect"),
+            Self::RefreshDevice => formatter.write_str("RefreshDevice"),
+            Self::CancelTask { task_id } => formatter
+                .debug_struct("CancelTask")
+                .field("task_id", task_id)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

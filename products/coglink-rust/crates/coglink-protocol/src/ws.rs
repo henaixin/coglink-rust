@@ -100,7 +100,7 @@ pub struct WsMessage {
 #[serde(deny_unknown_fields)]
 pub struct RegisterMessage {
     #[serde(deserialize_with = "register_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub role: WsRole,
     pub entity_id: String,
@@ -121,7 +121,7 @@ fn default_protocol() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct RegisteredMessage {
     #[serde(deserialize_with = "registered_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub ok: bool,
     pub protocol: u32,
@@ -135,7 +135,7 @@ pub struct RegisteredMessage {
 #[serde(deny_unknown_fields)]
 pub struct PingMessage {
     #[serde(deserialize_with = "ping_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub ts: String,
 }
@@ -143,7 +143,7 @@ pub struct PingMessage {
 #[serde(deny_unknown_fields)]
 pub struct PongMessage {
     #[serde(deserialize_with = "pong_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub ts: String,
 }
@@ -151,7 +151,7 @@ pub struct PongMessage {
 #[serde(deny_unknown_fields)]
 pub struct ErrorMessage {
     #[serde(deserialize_with = "error_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub error: ErrorObject,
 }
@@ -159,7 +159,7 @@ pub struct ErrorMessage {
 #[serde(deny_unknown_fields)]
 pub struct PeersMessage {
     #[serde(deserialize_with = "peers_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub devices: Vec<serde_json::Value>,
 }
@@ -167,7 +167,7 @@ pub struct PeersMessage {
 #[serde(deny_unknown_fields)]
 pub struct PeersUpdateMessage {
     #[serde(deserialize_with = "peers_update_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub devices: Vec<serde_json::Value>,
 }
@@ -175,7 +175,7 @@ pub struct PeersUpdateMessage {
 #[serde(deny_unknown_fields)]
 pub struct ConnectRequestMessage {
     #[serde(deserialize_with = "connect_request_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub conn_id: String,
     pub device_id: String,
@@ -186,7 +186,7 @@ pub struct ConnectRequestMessage {
 #[serde(deny_unknown_fields)]
 pub struct ConnectResponseMessage {
     #[serde(deserialize_with = "connect_response_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub conn_id: String,
     pub ok: bool,
@@ -197,7 +197,7 @@ pub struct ConnectResponseMessage {
 #[serde(deny_unknown_fields)]
 pub struct ConnCloseMessage {
     #[serde(deserialize_with = "conn_close_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub conn_id: String,
     pub reason: String,
@@ -206,7 +206,7 @@ pub struct ConnCloseMessage {
 #[serde(deny_unknown_fields)]
 pub struct TaskMessage {
     #[serde(deserialize_with = "task_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub task_id: String,
     pub conn_id: String,
@@ -220,7 +220,7 @@ pub struct TaskMessage {
 #[serde(deny_unknown_fields)]
 pub struct ProgressMessage {
     #[serde(deserialize_with = "progress_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub task_id: String,
     pub phase: String,
@@ -232,7 +232,7 @@ pub struct ProgressMessage {
 #[serde(deny_unknown_fields)]
 pub struct ControlMessage {
     #[serde(deserialize_with = "control_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub task_id: String,
     pub op: ControlOp,
@@ -241,7 +241,7 @@ pub struct ControlMessage {
 #[serde(deny_unknown_fields)]
 pub struct ResultMessage {
     #[serde(deserialize_with = "result_type")]
-    pub r#type: WsMessageType,
+    r#type: WsMessageType,
     pub request_id: String,
     pub task_id: String,
     pub outcome: TaskOutcome,

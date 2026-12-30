@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorCode {
@@ -176,18 +177,33 @@ pub enum ErrorSource {
     EdgeAgent,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ErrorObject {
-    pub code: ErrorCode,
-    pub message: String,
-    pub retryable: bool,
-    pub source: ErrorSource,
-    pub request_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<serde_json::Value>,
+    code: ErrorCode,
+    message: String,
+    retryable: bool,
+    source: ErrorSource,
+    request_id: String,
+    hint: Option<String>,
+    details: Option<serde_json::Value>,
+}
+
+impl Serialize for ErrorObject {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("ErrorObject", 7)?;
+        state.serialize_field("code", &self.code)?;
+        state.serialize_field("message", &self.message)?;
+        state.serialize_field("retryable", &self.code.retryable())?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("request_id", &self.request_id)?;
+        if let Some(hint) = &self.hint {
+            state.serialize_field("hint", hint)?;
+        }
+        if let Some(details) = &self.details {
+            state.serialize_field("details", &sanitize_details(details.clone()))?;
+        }
+        state.end()
+    }
 }
 
 #[derive(Deserialize)]
@@ -226,20 +242,60 @@ fn sanitize_details(value: serde_json::Value) -> serde_json::Value {
             entries
                 .into_iter()
                 .map(|(key, value)| {
-                    let sensitive = [
-                        "password",
-                        "token",
-                        "secret",
-                        "authorization",
-                        "private_key",
-                        "certificate",
-                    ]
-                    .iter()
-                    .any(|needle| key.to_ascii_lowercase().contains(needle));
+                    let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
+                    let safe = matches!(
+                        normalized.as_str(),
+                        "token_store"
+                            | "token_type"
+                            | "token_ttl_days"
+                            | "client_token_ref"
+                            | "secret_ref"
+                    );
+                    let sensitive = !safe
+                        && matches!(
+                            normalized.as_str(),
+                            "authorization"
+                                | "bearer"
+                                | "client_secret"
+                                | "cookie"
+                                | "credential"
+                                | "credentials"
+                                | "csrf_token"
+                                | "device_secret"
+                                | "password"
+                                | "passwd"
+                                | "private_key"
+                                | "pwd"
+                                | "secret"
+                                | "secret_hash"
+                                | "session"
+                                | "session_id"
+                                | "set_cookie"
+                                | "token"
+                                | "token_hash"
+                                | "admin_password"
+                                | "connection_password"
+                                | "api_key"
+                                | "apikey"
+                                | "access_token"
+                                | "refresh_token"
+                        )
+                        || (!safe
+                            && [
+                                "_token",
+                                "_secret",
+                                "_password",
+                                "_passwd",
+                                "_api_key",
+                                "_private_key",
+                                "_credential",
+                            ]
+                            .iter()
+                            .any(|suffix| normalized.ends_with(suffix)));
                     (
                         key,
                         if sensitive {
-                            serde_json::Value::String("[REDACTED]".into())
+                            serde_json::Value::String("******".into())
                         } else {
                             sanitize_details(value)
                         },
@@ -250,8 +306,67 @@ fn sanitize_details(value: serde_json::Value) -> serde_json::Value {
         serde_json::Value::Array(values) => {
             serde_json::Value::Array(values.into_iter().map(sanitize_details).collect())
         }
+        serde_json::Value::String(text) => serde_json::Value::String(redact_text(&text)),
         other => other,
     }
+}
+fn redact_text(input: &str) -> String {
+    let mut output = input.to_owned();
+    for marker in ["Bearer ", "bearer "] {
+        let mut search_from = 0;
+        while search_from < output.len() {
+            let Some(relative) = output[search_from..].find(marker) else {
+                break;
+            };
+            let start = search_from + relative + marker.len();
+            let end = output[start..]
+                .find(char::is_whitespace)
+                .map_or(output.len(), |offset| start + offset);
+            if &output[start..end] != "******" {
+                output.replace_range(start..end, "******");
+            }
+            search_from = start + 6;
+        }
+    }
+    for marker in [
+        "token", "secret", "password", "passwd", "pwd", "api_key", "apikey",
+    ] {
+        let lower = output.to_ascii_lowercase();
+        let mut search_from = 0;
+        while search_from < lower.len() {
+            let Some(relative) = lower[search_from..].find(marker) else {
+                break;
+            };
+            let key_start = search_from + relative;
+            let after_key = key_start + marker.len();
+            let Some(separator) = output[after_key..].find(['=', ':']) else {
+                break;
+            };
+            let value_start = after_key + separator + 1;
+            let value_end = output[value_start..]
+                .find([' ', ',', ';', '&', '"', '\''])
+                .map_or(output.len(), |offset| value_start + offset);
+            output.replace_range(value_start..value_end, "******");
+            search_from = value_start + 6;
+        }
+    }
+    let mut cursor = 0;
+    while let Some(relative) = output[cursor..].find("://") {
+        let scheme_end = cursor + relative;
+        let authority_start = scheme_end + 3;
+        let Some(at_relative) = output[authority_start..].find('@') else {
+            break;
+        };
+        let authority_end = authority_start + at_relative;
+        let Some(colon_relative) = output[authority_start..authority_end].find(':') else {
+            cursor = authority_end + 1;
+            continue;
+        };
+        let password_start = authority_start + colon_relative + 1;
+        output.replace_range(password_start..authority_end, "******");
+        cursor = password_start + 6;
+    }
+    output
 }
 impl ErrorObject {
     pub fn new(
@@ -269,6 +384,13 @@ impl ErrorObject {
             hint: None,
             details: None,
         }
+    }
+    pub fn details(&self) -> Option<&serde_json::Value> {
+        self.details.as_ref()
+    }
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(sanitize_details(details));
+        self
     }
 }
 pub fn retryable_table() -> [(ErrorCode, bool); 46] {

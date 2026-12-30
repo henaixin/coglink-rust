@@ -513,6 +513,36 @@ impl EdgeDashboard {
                 view.child(div().text_color(rgb(0xb42318)).child(error))
             })
     }
+
+    fn command_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        command: ControllerCommand,
+        _cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let controller = self
+            .controller_runtime
+            .as_ref()
+            .map(ControllerRuntime::controller);
+        div()
+            .id(id)
+            .px_3()
+            .py_2()
+            .bg(rgb(0x3155c6))
+            .text_color(rgb(0xffffff))
+            .cursor_pointer()
+            .child(label)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if let Some(controller) = controller.clone() {
+                    let command = command.clone();
+                    cx.spawn(async move |_| {
+                        let _ = controller.send(command).await;
+                    })
+                    .detach();
+                }
+            })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -532,6 +562,17 @@ impl Render for EdgeDashboard {
             .map(|info| format!("{} · {} · {}", info.name, info.platform, info.device_id))
             .unwrap_or_else(|| "No device enrolled".into());
         let logs = self.state.task_log.entries().count();
+        let log_rows = self
+            .state
+            .task_log
+            .entries()
+            .map(|entry| {
+                format!(
+                    "[{}] {} · {:?} · {}",
+                    entry.timestamp, entry.task_id, entry.level, entry.message
+                )
+            })
+            .collect::<Vec<_>>();
         let enrollment = &self.state.enrollment;
         let center_url = enrollment.center_url.clone();
         let center_url_error = enrollment.center_url_error.clone();
@@ -616,17 +657,45 @@ impl Render for EdgeDashboard {
                                     ),
                             ),
                     )
-                    .child(Self::card(
-                        "连接状态",
-                        format!("{:?}", self.state.connection.status),
-                    )),
+                    .child(
+                        Self::card("连接状态", format!("{:?}", self.state.connection.status))
+                            .child(self.command_button(
+                                "connect",
+                                "Connect",
+                                ControllerCommand::Connect,
+                                _cx,
+                            ))
+                            .child(self.command_button(
+                                "disconnect",
+                                "Disconnect",
+                                ControllerCommand::Disconnect,
+                                _cx,
+                            ))
+                            .child(self.command_button(
+                                "refresh-device",
+                                "Refresh device",
+                                ControllerCommand::RefreshDevice,
+                                _cx,
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .gap_3()
                     .child(Self::card("设备信息", device))
-                    .child(Self::card("任务日志", format!("{} 条日志", logs))),
+                    .child(
+                        Self::card("任务日志", format!("{} 条日志", logs))
+                            .children(log_rows)
+                            .child(self.command_button(
+                                "cancel-task",
+                                "Cancel active task",
+                                ControllerCommand::CancelTask {
+                                    task_id: "active-task".into(),
+                                },
+                                _cx,
+                            )),
+                    ),
             )
     }
 }

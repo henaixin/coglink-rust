@@ -1,0 +1,12 @@
+[package]
+name = "coglink-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+coglink-config = { path = "../../crates/coglink-config" }
+coglink-protocol = { path = "../../crates/coglink-protocol" }
+
+[lints]
+workspace = true

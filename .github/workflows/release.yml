@@ -87,6 +87,12 @@ jobs:
           mkdir -p dist
           scripts/package-release.sh "$version" "${{ matrix.target }}" "${{ inputs.site || 'site' }}" dist "${{ matrix.component }}"
         shell: bash
+      - name: Assert release contains no secrets
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CA_CRT: ${{ secrets.CA_CRT }}
+        run: python3 scripts/verify-no-secrets.py dist
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.component }}-${{ matrix.target }}

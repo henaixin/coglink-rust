@@ -68,6 +68,8 @@ staging_directory="$repo_root/target/package-staging/$target/$environment"
 mkdir -p "$output_directory" "$staging_directory"
 : > "$output_directory/SHA-256SUMS"
 
+public_config="$(sed "s/^  id: site$/  id: $environment/" "$repo_root/configs/site.yaml.example")"
+
 components=(center client edge)
 if [[ "$component_filter" != "all" ]]; then
     components=("$component_filter")
@@ -93,16 +95,15 @@ for component in "${components[@]}"; do
     fi
     install -m 0755 "$binary" "$package_directory/bin/$binary_name"
 
-    if [[ -n "${CONFIG:-}" ]]; then
+    if [[ -x "$pack_binary" ]]; then
         rendered_config="$(
             cd "$repo_root"
-            CONFIG="$CONFIG" EDGE_ENROLL="${EDGE_ENROLL:-}" CA_CRT="${CA_CRT:-}" \
+            CONFIG="$public_config" EDGE_ENROLL="__RUNTIME_EDGE_ENROLL__" CA_CRT="" \
                 "$pack_binary" render "$component"
         )"
         printf '%s\n' "$rendered_config" > "$package_directory/config/site.yaml"
     else
-        sed "s/^  id: site$/  id: $environment/" \
-            "$repo_root/configs/site.yaml.example" > "$package_directory/config/site.yaml"
+        printf '%s\n' "$public_config" > "$package_directory/config/site.yaml"
     fi
 
     embedding_model="coglink-embedding"

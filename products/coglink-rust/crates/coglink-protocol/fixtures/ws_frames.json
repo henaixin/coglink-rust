@@ -1,0 +1,16 @@
+[
+  {"type":"register","request_id":"r1","role":"client","entity_id":"c1","secret":"secret","protocol":1,"capabilities":[]},
+  {"type":"registered","request_id":"r1","ok":true,"protocol":1,"server_time":"2026-01-01T00:00:00Z"},
+  {"type":"peers","request_id":"r2","devices":[]},
+  {"type":"peers_update","request_id":"r3","devices":[]},
+  {"type":"ping","request_id":"r4","ts":"2026-01-01T00:00:00Z"},
+  {"type":"pong","request_id":"r4","ts":"2026-01-01T00:00:00Z"},
+  {"type":"connect_request","request_id":"r5","conn_id":"x1","device_id":"d1","password":"secret","purpose":"shell"},
+  {"type":"connect_response","request_id":"r5","conn_id":"x1","ok":true},
+  {"type":"conn_close","request_id":"r6","conn_id":"x1","reason":"done"},
+  {"type":"task","request_id":"r7","task_id":"t1","conn_id":"x1","action":"ping","params":{},"heartbeat_interval_ms":30000,"deadline_ms":1000,"stale_ttl_ms":2000},
+  {"type":"progress","request_id":"r7","task_id":"t1","phase":"running","elapsed_ms":1},
+  {"type":"control","request_id":"r7","task_id":"t1","op":"cancel"},
+  {"type":"result","request_id":"r7","task_id":"t1","outcome":"succeeded","data":{}},
+  {"type":"error","request_id":"r8","error":{"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r8"}}
+]

@@ -31,7 +31,7 @@ impl ServiceIdentity {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL_TOOLS, ErrorCode, ErrorObject, ErrorSource, PROTOCOL_VERSION, ServiceIdentity,
+        ALL_TOOLS, ErrorCode, ErrorObject, ErrorSource, PROTOCOL_VERSION, ServiceIdentity, ws,
     };
 
     #[test]
@@ -48,6 +48,14 @@ mod tests {
         assert_eq!(ErrorCode::ALL.len(), 46);
         assert!(ErrorCode::EBusy.retryable());
         assert!(!ErrorCode::EInvalidParams.retryable());
+        let tools: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/tools.json")).unwrap();
+        assert_eq!(tools["ljb"].as_array().unwrap().len(), 5);
+        assert_eq!(tools["kb"].as_array().unwrap().len(), 7);
+        assert_eq!(tools["sync"].as_array().unwrap().len(), 5);
+        let errors: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/errors.json")).unwrap();
+        assert_eq!(errors["codes"].as_array().unwrap().len(), 46);
     }
 
     #[test]
@@ -62,5 +70,32 @@ mod tests {
         assert_eq!(json["code"], "E_AUTH_FORBIDDEN");
         assert_eq!(json["source"], "center");
         assert_eq!(json["retryable"], false);
+    }
+
+    #[test]
+    fn all_websocket_message_shapes_deserialize() {
+        let frames: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../fixtures/ws_frames.json")).unwrap();
+        assert_eq!(frames.len(), 14);
+        for frame in frames {
+            match frame["type"].as_str().unwrap() {
+                "peers" => {
+                    let _: ws::PeersMessage = serde_json::from_value(frame).unwrap();
+                }
+                "peers_update" => {
+                    let _: ws::PeersUpdateMessage = serde_json::from_value(frame).unwrap();
+                }
+                "connect_request" => {
+                    let _: ws::ConnectRequestMessage = serde_json::from_value(frame).unwrap();
+                }
+                "connect_response" => {
+                    let _: ws::ConnectResponseMessage = serde_json::from_value(frame).unwrap();
+                }
+                "conn_close" => {
+                    let _: ws::ConnCloseMessage = serde_json::from_value(frame).unwrap();
+                }
+                _ => {}
+            };
+        }
     }
 }

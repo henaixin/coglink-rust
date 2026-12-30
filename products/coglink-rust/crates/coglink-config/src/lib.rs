@@ -21,12 +21,19 @@ pub struct CenterConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_pem: Option<String>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CenterSecurityConfig {
     pub session_secret: String,
 }
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+impl Default for CenterSecurityConfig {
+    fn default() -> Self {
+        Self {
+            session_secret: "change-me".into(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KnowledgeConfig {
     pub embedding_model: String,
@@ -35,6 +42,18 @@ pub struct KnowledgeConfig {
     pub vector_format: String,
     pub sqlite_vec_version: String,
     pub tokenizer_version: String,
+}
+impl Default for KnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            embedding_model: "coglink-embedding".into(),
+            embedding_model_revision: "v1".into(),
+            embedding_dim: 1536,
+            vector_format: "f32le".into(),
+            sqlite_vec_version: "pinned".into(),
+            tokenizer_version: "fts5-cjk-v1".into(),
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,10 +86,10 @@ pub struct ClientKnowledgeConfig {
 impl Default for ClientKnowledgeConfig {
     fn default() -> Self {
         Self {
-            database_path: String::new(),
-            keyword_weight: 0.0,
-            vector_weight: 0.0,
-            query_embedding_timeout_ms: 0,
+            database_path: "~/.local/share/coglink/client-knowledge.db".into(),
+            keyword_weight: 0.6,
+            vector_weight: 0.4,
+            query_embedding_timeout_ms: 5000,
         }
     }
 }
@@ -80,6 +99,8 @@ pub struct ClientCenterConfig {
     pub ws_url: String,
     pub api_url: String,
     pub tls_verify: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,12 +125,23 @@ pub struct EdgeCenterConfig {
     pub ws_url: String,
     pub enroll_url: String,
     pub tls_verify: bool,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
+    #[serde(default = "default_reconnect_min_ms")]
     pub reconnect_min_ms: u64,
-    #[serde(default)]
+    #[serde(default = "default_reconnect_max_ms")]
     pub reconnect_max_ms: u64,
-    #[serde(default)]
+    #[serde(default = "default_register_timeout_seconds")]
     pub register_timeout_seconds: u64,
+}
+fn default_reconnect_min_ms() -> u64 {
+    1_000
+}
+fn default_reconnect_max_ms() -> u64 {
+    60_000
+}
+fn default_register_timeout_seconds() -> u64 {
+    60
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,7 +162,7 @@ pub struct EdgeSerialConfig {
 impl Default for EdgeSerialConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             default_baud: 115200,
         }
     }
@@ -190,6 +222,7 @@ impl ConfigDocument {
                     ws_url: "ws://localhost:8181/ws/v1/client".into(),
                     api_url: "http://localhost:8181".into(),
                     tls_verify: true,
+                    ca_pem: None,
                 },
                 state_dir: "~/.config/coglink".into(),
                 knowledge: ClientKnowledgeConfig {
@@ -208,6 +241,7 @@ impl ConfigDocument {
                     ws_url: "ws://localhost:8181/ws/v1/edge".into(),
                     enroll_url: "http://localhost:8181/api/v1/edge/enroll".into(),
                     tls_verify: true,
+                    ca_pem: None,
                     reconnect_min_ms: 1_000,
                     reconnect_max_ms: 60_000,
                     register_timeout_seconds: 60,
@@ -274,5 +308,13 @@ mod tests {
         let config = ConfigDocument::from_yaml(template).expect("site template is compatible");
         assert_eq!(config.site.id, DEFAULT_ENVIRONMENT);
         assert_eq!(config.edge.center.reconnect_max_ms, 60_000);
+    }
+    #[test]
+    fn minimal_document_gets_operational_defaults() {
+        let yaml = "site:\n  id: site\ncenter:\n  database:\n    url: postgres://db\n  server:\n    host: 0.0.0.0\n    port: 8181\n    public_url: http://localhost\nclient:\n  center:\n    ws_url: ws://localhost/ws\n    api_url: http://localhost\n    tls_verify: true\n  state_dir: /tmp/client\nedge:\n  agent:\n    name: edge\n    state_dir: /tmp/edge\n  center:\n    ws_url: ws://localhost/ws\n    enroll_url: http://localhost/enroll\n    tls_verify: true\n  runtime:\n    fast_lane: 8\n    slow_lane: 2\n    queue_size: 32\n    max_output_bytes: 100\n    heartbeat_interval_ms: 30000\n    default_deadline_ms: 1000";
+        let config = ConfigDocument::from_yaml(yaml).unwrap();
+        assert_eq!(config.client.knowledge.keyword_weight, 0.6);
+        assert!(config.edge.serial.enabled);
+        assert_eq!(config.center.security.session_secret, "change-me");
     }
 }

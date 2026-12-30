@@ -104,6 +104,48 @@ pub struct ErrorMessage {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PeersMessage {
+    pub r#type: WsMessageType,
+    pub request_id: String,
+    pub devices: Vec<serde_json::Value>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeersUpdateMessage {
+    pub r#type: WsMessageType,
+    pub request_id: String,
+    pub devices: Vec<serde_json::Value>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectRequestMessage {
+    pub r#type: WsMessageType,
+    pub request_id: String,
+    pub conn_id: String,
+    pub device_id: String,
+    pub password: String,
+    pub purpose: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectResponseMessage {
+    pub r#type: WsMessageType,
+    pub request_id: String,
+    pub conn_id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<ErrorObject>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnCloseMessage {
+    pub r#type: WsMessageType,
+    pub request_id: String,
+    pub conn_id: String,
+    pub reason: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskMessage {
     pub r#type: WsMessageType,
     pub request_id: String,

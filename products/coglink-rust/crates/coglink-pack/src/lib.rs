@@ -32,7 +32,10 @@ pub fn render_config(
             ),
         };
     }
-    document.center.ca_pem = ca_crt.filter(|value| !value.is_empty()).map(str::to_owned);
+    let ca_pem = ca_crt.filter(|value| !value.is_empty()).map(str::to_owned);
+    document.center.ca_pem = ca_pem.clone();
+    document.client.center.ca_pem = ca_pem.clone();
+    document.edge.center.ca_pem = ca_pem;
     match component {
         Component::Center => serde_yaml::to_string(&document.center),
         Component::Client => serde_yaml::to_string(&document.client),
@@ -94,6 +97,14 @@ edge:
     fn optional_ca_is_omitted() {
         let output = render_config(CONFIG, Some("token"), None, Component::Edge).unwrap();
         assert!(!output.contains("ca_pem"));
+    }
+    #[test]
+    fn ca_is_propagated_to_client_and_edge() {
+        let client =
+            render_config(CONFIG, Some("token"), Some("CA DATA"), Component::Client).unwrap();
+        let edge = render_config(CONFIG, Some("token"), Some("CA DATA"), Component::Edge).unwrap();
+        assert!(client.contains("ca_pem: CA DATA"));
+        assert!(edge.contains("ca_pem: CA DATA"));
     }
     #[test]
     fn hash_is_stable() {

@@ -250,3 +250,62 @@ pub struct ResultMessage {
     #[serde(default)]
     pub error: Option<ErrorObject>,
 }
+
+macro_rules! message_type_getter {
+    ($(($message:ident, $variant:ident)),+ $(,)?) => { $(impl $message { pub const fn message_type(&self) -> WsMessageType { WsMessageType::$variant } })+ };
+}
+message_type_getter!(
+    (RegisterMessage, Register),
+    (RegisteredMessage, Registered),
+    (PingMessage, Ping),
+    (PongMessage, Pong),
+    (ErrorMessage, Error),
+    (PeersMessage, Peers),
+    (PeersUpdateMessage, PeersUpdate),
+    (ConnectRequestMessage, ConnectRequest),
+    (ConnectResponseMessage, ConnectResponse),
+    (ConnCloseMessage, ConnClose),
+    (TaskMessage, Task),
+    (ProgressMessage, Progress),
+    (ControlMessage, Control),
+    (ResultMessage, Result)
+);
+
+impl RegisterMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        role: WsRole,
+        entity_id: impl Into<String>,
+        secret: impl Into<String>,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::Register,
+            request_id: request_id.into(),
+            role,
+            entity_id: entity_id.into(),
+            secret: SecretString(secret.into()),
+            protocol: PROTOCOL_VERSION,
+            capabilities: Vec::new(),
+            client_version: None,
+            ts: None,
+        }
+    }
+}
+impl ConnectRequestMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        conn_id: impl Into<String>,
+        device_id: impl Into<String>,
+        password: impl Into<String>,
+        purpose: impl Into<String>,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::ConnectRequest,
+            request_id: request_id.into(),
+            conn_id: conn_id.into(),
+            device_id: device_id.into(),
+            password: SecretString(password.into()),
+            purpose: purpose.into(),
+        }
+    }
+}

@@ -119,5 +119,15 @@ mod tests {
         assert_eq!(details["nested"]["safe"], "ok");
         let round_trip = serde_json::to_value(error).unwrap();
         assert_eq!(round_trip["details"]["token"], "******");
+        for text in [
+            "token=abcx中",
+            "token=aaaaaaaaaaaatoken=abc",
+            "token=aaaaaaaaaaaa token=def",
+        ] {
+            let wire = serde_json::json!({"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r1","details":{"note":text}});
+            let _: ErrorObject = serde_json::from_value(wire).unwrap();
+        }
+        let invalid = serde_json::json!({"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r1","details":"Bearer abcdef"});
+        assert!(serde_json::from_value::<ErrorObject>(invalid).is_err());
     }
 }

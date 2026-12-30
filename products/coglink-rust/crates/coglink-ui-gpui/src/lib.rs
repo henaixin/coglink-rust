@@ -17,6 +17,11 @@ use tokio::sync::{mpsc, oneshot};
 
 pub const CRATE_NAME: &str = "coglink-ui-gpui";
 pub const MAX_TASK_LOG_ENTRIES: usize = 500;
+pub const GPUI_REVISION: &str = env!("COGLINK_GPUI_REVISION");
+
+pub fn build_manifest() -> &'static str {
+    include_str!(concat!(env!("OUT_DIR"), "/coglink-build-manifest.json"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrollmentRequest {
@@ -803,5 +808,10 @@ mod tests {
                 Some(ControllerEvent::EnrollmentSucceeded(_))
             ));
         });
+    }
+
+    #[test]
+    fn build_manifest_records_gpui_revision() {
+        assert!(build_manifest().contains(GPUI_REVISION));
     }
 }

@@ -98,4 +98,21 @@ mod tests {
             };
         }
     }
+
+    #[test]
+    fn websocket_discriminator_mismatch_is_rejected() {
+        let frame = serde_json::json!({"type":"registered","request_id":"r1","role":"client","entity_id":"c1","secret":"secret"});
+        assert!(serde_json::from_value::<ws::RegisterMessage>(frame).is_err());
+    }
+
+    #[test]
+    fn error_retryable_and_details_are_validated() {
+        let mismatch = serde_json::json!({"code":"E_BUSY","message":"busy","retryable":false,"source":"center","request_id":"r1"});
+        assert!(serde_json::from_value::<ErrorObject>(mismatch).is_err());
+        let sensitive = serde_json::json!({"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r1","details":{"token":"secret","nested":{"password":"pw","safe":"ok"}}});
+        let error: ErrorObject = serde_json::from_value(sensitive).unwrap();
+        let details = error.details.unwrap();
+        assert_eq!(details["token"], "[REDACTED]");
+        assert_eq!(details["nested"]["safe"], "ok");
+    }
 }

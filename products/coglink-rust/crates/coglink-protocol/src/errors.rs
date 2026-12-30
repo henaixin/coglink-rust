@@ -176,7 +176,7 @@ pub enum ErrorSource {
     EdgeAgent,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorObject {
     pub code: ErrorCode,
@@ -188,6 +188,70 @@ pub struct ErrorObject {
     pub hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorObjectWire {
+    code: ErrorCode,
+    message: String,
+    retryable: bool,
+    source: ErrorSource,
+    request_id: String,
+    hint: Option<String>,
+    details: Option<serde_json::Value>,
+}
+impl<'de> Deserialize<'de> for ErrorObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = ErrorObjectWire::deserialize(deserializer)?;
+        if raw.retryable != raw.code.retryable() {
+            return Err(serde::de::Error::custom(
+                "retryable does not match error code table",
+            ));
+        }
+        Ok(Self {
+            code: raw.code,
+            message: raw.message,
+            retryable: raw.retryable,
+            source: raw.source,
+            request_id: raw.request_id,
+            hint: raw.hint,
+            details: raw.details.map(sanitize_details),
+        })
+    }
+}
+fn sanitize_details(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(entries) => serde_json::Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    let sensitive = [
+                        "password",
+                        "token",
+                        "secret",
+                        "authorization",
+                        "private_key",
+                        "certificate",
+                    ]
+                    .iter()
+                    .any(|needle| key.to_ascii_lowercase().contains(needle));
+                    (
+                        key,
+                        if sensitive {
+                            serde_json::Value::String("[REDACTED]".into())
+                        } else {
+                            sanitize_details(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(sanitize_details).collect())
+        }
+        other => other,
+    }
 }
 impl ErrorObject {
     pub fn new(

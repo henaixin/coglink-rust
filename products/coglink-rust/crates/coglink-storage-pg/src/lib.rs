@@ -212,7 +212,7 @@ impl TaskRepository<'_> {
     pub async fn events(&self, task_id: impl ToString) -> Result<Vec<TaskEvent>, sqlx::Error> {
         let task_id = task_id.to_string();
         sqlx::query_as::<_, TaskEvent>(
-            "SELECT * FROM forward.task_event WHERE task_id = $1 ORDER BY event_id",
+            "SELECT * FROM forward.task_event WHERE task_id = $1 ORDER BY created_at, event_id",
         )
         .bind(task_id)
         .fetch_all(self.pool)

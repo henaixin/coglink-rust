@@ -318,127 +318,23 @@ fn sanitize_details(value: serde_json::Value) -> serde_json::Value {
     }
 }
 fn redact_text(input: &str) -> String {
-    let mut text = input.to_owned();
-    text = redact_bearer(&text);
-    text = redact_key_values(&text);
-    redact_url_credentials(&text)
-}
-
-fn redact_bearer(input: &str) -> String {
-    let mut output = String::new();
-    let mut rest = input;
-    while let Some(relative) = rest.to_ascii_lowercase().find("bearer") {
-        let (before, candidate) = rest.split_at(relative);
-        let after = &candidate[6..];
-        let whitespace = after
-            .chars()
-            .take_while(|character| character.is_whitespace())
-            .count();
-        if whitespace == 0 {
-            output.push_str(before);
-            output.push_str(&candidate[..6]);
-            rest = after;
-            continue;
-        }
-        let value = &after[whitespace..];
-        let value_end = value
-            .char_indices()
-            .find(|(_, character)| character.is_whitespace())
-            .map_or(value.len(), |(index, _)| index);
-        if value[..value_end].chars().count() < 4 {
-            output.push_str(before);
-            output.push_str(&candidate[..6 + whitespace + value_end]);
-        } else {
-            output.push_str(before);
-            output.push_str(&candidate[..6]);
-            output.push(' ');
-            output.push_str("******");
-        }
-        rest = &value[value_end..];
-    }
-    output.push_str(rest);
-    output
-}
-
-fn redact_key_values(input: &str) -> String {
-    let keys = [
-        "token", "secret", "password", "passwd", "pwd", "api_key", "api-key", "apikey",
-    ];
-    let mut output = input.to_owned();
-    for key in keys {
-        let mut search_from = 0;
-        while search_from < output.len() {
-            let lower = output[search_from..].to_ascii_lowercase();
-            let Some(relative) = lower.find(key) else {
-                break;
-            };
-            let start = search_from + relative;
-            let before_is_word = start > 0
-                && output[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
-            let key_end = start + key.len();
-            let after_is_word = output[key_end..]
-                .chars()
-                .next()
-                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
-            if before_is_word || after_is_word {
-                search_from = key_end;
-                continue;
-            }
-            let suffix = &output[key_end..];
-            let Some(delimiter_offset) = suffix.find(['=', ':']) else {
-                break;
-            };
-            let delimiter_end = key_end + delimiter_offset + 1;
-            let value = &output[delimiter_end..];
-            let whitespace = value
-                .chars()
-                .take_while(|character| character.is_whitespace())
-                .count();
-            let value = &value[whitespace..];
-            let value_end = if let Some(stripped) = value.strip_prefix('"') {
-                stripped.find('"').map_or(value.len(), |index| index + 2)
-            } else if let Some(stripped) = value.strip_prefix('\'') {
-                stripped.find('\'').map_or(value.len(), |index| index + 2)
-            } else {
-                value.find([' ', ',', ';', '&']).unwrap_or(value.len())
-            };
-            let end = delimiter_end + whitespace + value_end;
-            let value_start = delimiter_end + whitespace;
-            output.replace_range(value_start..end, "******");
-            search_from = value_start + 6;
-        }
-    }
-    output
-}
-
-fn redact_url_credentials(input: &str) -> String {
-    let mut output = input.to_owned();
-    let mut search_from = 0;
-    while let Some(relative) = output[search_from..].find("://") {
-        let authority_start = search_from + relative + 3;
-        let authority = &output[authority_start..];
-        let authority_end = authority
-            .find(['/', '?', '#', ' ', '\t'])
-            .map_or(output.len(), |index| authority_start + index);
-        let authority = &output[authority_start..authority_end];
-        let Some(at) = authority.find('@') else {
-            search_from = authority_end;
-            continue;
-        };
-        let user_info = &authority[..at];
-        let Some(colon) = user_info.find(':') else {
-            search_from = authority_end;
-            continue;
-        };
-        let password_start = authority_start + colon + 1;
-        let password_end = authority_start + at;
-        output.replace_range(password_start..password_end, "******");
-        search_from = password_start + 6;
-    }
-    output
+    use regex::Regex;
+    let bearer = Regex::new(r"(?i)\b(bearer)\s+([A-Za-z0-9\-._~+/=]{4,})").unwrap();
+    let key_value = Regex::new(r#"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key)\b("?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)"#).unwrap();
+    let url_credentials =
+        Regex::new(r"(?P<prefix>[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]+:)(?P<password>[^@\s/]+)@")
+            .unwrap();
+    let masked = bearer.replace_all(input, |captures: &regex::Captures| {
+        format!("{} ******", &captures[1])
+    });
+    let masked = key_value.replace_all(&masked, |captures: &regex::Captures| {
+        format!("{}{}{}******", &captures[1], &captures[2], &captures[3])
+    });
+    url_credentials
+        .replace_all(&masked, |captures: &regex::Captures| {
+            format!("{}******@", &captures["prefix"])
+        })
+        .into_owned()
 }
 
 impl ErrorObject {
@@ -483,9 +379,12 @@ impl ErrorObject {
         self.hint = Some(hint.into());
         self
     }
-    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+    pub fn with_details(mut self, details: serde_json::Value) -> Result<Self, &'static str> {
+        if !details.is_object() {
+            return Err("details must be a JSON object or null");
+        }
         self.details = Some(sanitize_details(details));
-        self
+        Ok(self)
     }
 }
 pub fn retryable_table() -> [(ErrorCode, bool); 46] {

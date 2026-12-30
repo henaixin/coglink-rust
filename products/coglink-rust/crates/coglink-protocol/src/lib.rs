@@ -129,5 +129,16 @@ mod tests {
         }
         let invalid = serde_json::json!({"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r1","details":"Bearer abcdef"});
         assert!(serde_json::from_value::<ErrorObject>(invalid).is_err());
+        assert!(
+            ErrorObject::new(ErrorCode::ENotFound, "m", ErrorSource::Center, "r1")
+                .with_details(serde_json::json!("bad"))
+                .is_err()
+        );
+        let semantic = serde_json::json!({"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r1","details":{"a":"token=abc\ntoken=def","b":"(Bearer abcdef)","c":"api-key=abc"}});
+        let semantic: ErrorObject = serde_json::from_value(semantic).unwrap();
+        let details = semantic.details().unwrap();
+        assert_eq!(details["a"], "token=******\ntoken=******");
+        assert_eq!(details["b"], "(Bearer ******)");
+        assert_eq!(details["c"], "api-key=******");
     }
 }

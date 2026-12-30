@@ -309,3 +309,169 @@ impl ConnectRequestMessage {
         }
     }
 }
+impl RegisteredMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        ok: bool,
+        protocol: u32,
+        server_time: impl Into<String>,
+        heartbeat_interval_ms: Option<u64>,
+        error: Option<ErrorObject>,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::Registered,
+            request_id: request_id.into(),
+            ok,
+            protocol,
+            server_time: server_time.into(),
+            heartbeat_interval_ms,
+            error,
+        }
+    }
+}
+impl PeersMessage {
+    pub fn new(request_id: impl Into<String>, devices: Vec<serde_json::Value>) -> Self {
+        Self {
+            r#type: WsMessageType::Peers,
+            request_id: request_id.into(),
+            devices,
+        }
+    }
+}
+impl PeersUpdateMessage {
+    pub fn new(request_id: impl Into<String>, devices: Vec<serde_json::Value>) -> Self {
+        Self {
+            r#type: WsMessageType::PeersUpdate,
+            request_id: request_id.into(),
+            devices,
+        }
+    }
+}
+impl PingMessage {
+    pub fn new(request_id: impl Into<String>, ts: impl Into<String>) -> Self {
+        Self {
+            r#type: WsMessageType::Ping,
+            request_id: request_id.into(),
+            ts: ts.into(),
+        }
+    }
+}
+impl PongMessage {
+    pub fn new(request_id: impl Into<String>, ts: impl Into<String>) -> Self {
+        Self {
+            r#type: WsMessageType::Pong,
+            request_id: request_id.into(),
+            ts: ts.into(),
+        }
+    }
+}
+impl ErrorMessage {
+    pub fn new(request_id: impl Into<String>, error: ErrorObject) -> Self {
+        Self {
+            r#type: WsMessageType::Error,
+            request_id: request_id.into(),
+            error,
+        }
+    }
+}
+impl ConnectResponseMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        conn_id: impl Into<String>,
+        ok: bool,
+        error: Option<ErrorObject>,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::ConnectResponse,
+            request_id: request_id.into(),
+            conn_id: conn_id.into(),
+            ok,
+            error,
+        }
+    }
+}
+impl ConnCloseMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        conn_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::ConnClose,
+            request_id: request_id.into(),
+            conn_id: conn_id.into(),
+            reason: reason.into(),
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+impl TaskMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        task_id: impl Into<String>,
+        conn_id: impl Into<String>,
+        action: impl Into<String>,
+        params: serde_json::Value,
+        heartbeat_interval_ms: u64,
+        deadline_ms: u64,
+        stale_ttl_ms: u64,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::Task,
+            request_id: request_id.into(),
+            task_id: task_id.into(),
+            conn_id: conn_id.into(),
+            action: action.into(),
+            params,
+            heartbeat_interval_ms,
+            deadline_ms,
+            stale_ttl_ms,
+        }
+    }
+}
+impl ProgressMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        task_id: impl Into<String>,
+        phase: impl Into<String>,
+        elapsed_ms: u64,
+        output: Option<String>,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::Progress,
+            request_id: request_id.into(),
+            task_id: task_id.into(),
+            phase: phase.into(),
+            elapsed_ms,
+            output,
+        }
+    }
+}
+impl ControlMessage {
+    pub fn new(request_id: impl Into<String>, task_id: impl Into<String>, op: ControlOp) -> Self {
+        Self {
+            r#type: WsMessageType::Control,
+            request_id: request_id.into(),
+            task_id: task_id.into(),
+            op,
+        }
+    }
+}
+impl ResultMessage {
+    pub fn new(
+        request_id: impl Into<String>,
+        task_id: impl Into<String>,
+        outcome: TaskOutcome,
+        data: Option<serde_json::Value>,
+        error: Option<ErrorObject>,
+    ) -> Self {
+        Self {
+            r#type: WsMessageType::Result,
+            request_id: request_id.into(),
+            task_id: task_id.into(),
+            outcome,
+            data,
+            error,
+        }
+    }
+}

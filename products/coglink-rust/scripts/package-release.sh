@@ -22,6 +22,17 @@ component_filter="${5:-all}"
     echo "version must be a semantic version without a leading v: $version" >&2
     exit 2
 }
+if [[ "$version" == *-* ]]; then
+    prerelease="${version#*-}"
+    prerelease="${prerelease%%+*}"
+    IFS='.' read -r -a prerelease_identifiers <<< "$prerelease"
+    for identifier in "${prerelease_identifiers[@]}"; do
+        if [[ "$identifier" =~ ^0[0-9]+$ ]]; then
+            echo "numeric prerelease identifiers cannot have leading zeroes: $version" >&2
+            exit 2
+        fi
+    done
+fi
 [[ "$component_filter" == "all" || "$component_filter" =~ ^(center|client|edge)$ ]] || {
     echo "component must be center, client, edge, or all: $component_filter" >&2
     exit 2
@@ -36,6 +47,18 @@ fi
 }
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    else
+        echo "sha256sum or shasum is required" >&2
+        exit 1
+    fi
+}
+
 binary_directory="$repo_root/target/$target/release"
 pack_binary="$binary_directory/coglink-pack"
 if [[ ! -x "$pack_binary" && -x "$pack_binary.exe" ]]; then
@@ -82,18 +105,44 @@ for component in "${components[@]}"; do
             "$repo_root/configs/site.yaml.example" > "$package_directory/config/site.yaml"
     fi
 
+    embedding_model="coglink-embedding"
+    embedding_dim=1536
+    sqlite_vec_version="pinned"
+    embedding_model_revision="v1"
+    if [[ -n "${CONFIG:-}" ]]; then
+        metadata="$(
+            cd "$repo_root"
+            CONFIG="$CONFIG" "$pack_binary" metadata
+        )"
+        IFS=$'\t' read -r config_site_id embedding_model embedding_dim sqlite_vec_version embedding_model_revision <<< "$metadata"
+    fi
+
     manifest="$package_directory/manifest.json"
-    binary_sha256="$(sha256sum "$package_directory/bin/$binary_name" | cut -d ' ' -f 1)"
-    config_sha256="$(sha256sum "$package_directory/config/site.yaml" | cut -d ' ' -f 1)"
+    binary_sha256="$(sha256_file "$package_directory/bin/$binary_name")"
+    config_sha256="$(sha256_file "$package_directory/config/site.yaml")"
     binary_size="$(wc -c < "$package_directory/bin/$binary_name" | tr -d ' ')"
     config_size="$(wc -c < "$package_directory/config/site.yaml" | tr -d ' ')"
     plink_sha256="null"
-    for plink in "$binary_directory/plink" "$binary_directory/plink.exe"; do
+    plink_source=""
+    for plink in "$binary_directory/plink" "$binary_directory/plink.exe" "$binary_directory/coglink-plink" "$binary_directory/coglink-plink.exe"; do
         if [[ -f "$plink" ]]; then
-            plink_sha256="\"$(sha256sum "$plink" | cut -d ' ' -f 1)\""
+            plink_source="$plink"
+            plink_sha256="\"$(sha256_file "$plink_source")\""
             break
         fi
     done
+    plink_artifact=""
+    if [[ "$target" == *windows* ]]; then
+        [[ -n "$plink_source" ]] || {
+            echo "Windows release requires a Plink binary" >&2
+            exit 1
+        }
+        plink_name="plink.exe"
+        install -m 0755 "$plink_source" "$package_directory/bin/$plink_name"
+        plink_artifact="$(printf ',\n    {\"path\": \"bin/%s\", \"sha256\": \"%s\", \"size\": %s}' \
+            "$plink_name" "$(sha256_file "$package_directory/bin/$plink_name")" \
+            "$(wc -c < "$package_directory/bin/$plink_name" | tr -d ' ')")"
+    fi
     cat > "$manifest" <<EOF
 {
   "schema_version": 1,
@@ -105,20 +154,21 @@ for component in "${components[@]}"; do
   "environment": "$environment",
   "config_sha256": "$config_sha256",
   "plink_sha256": $plink_sha256,
-  "gpui_revision": "workspace",
-  "sqlite_vec_version": "pinned",
-  "embedding_model": "coglink-embedding",
-  "embedding_dim": 1536,
+  "gpui_revision": "${GPUI_REVISION:-workspace}",
+  "sqlite_vec_version": "$sqlite_vec_version",
+  "embedding_model": "$embedding_model",
+  "embedding_model_revision": "$embedding_model_revision",
+  "embedding_dim": $embedding_dim,
   "artifacts": [
     {"path": "bin/$binary_name", "sha256": "$binary_sha256", "size": $binary_size},
-    {"path": "config/site.yaml", "sha256": "$config_sha256", "size": $config_size}
+    {"path": "config/site.yaml", "sha256": "$config_sha256", "size": $config_size}$plink_artifact
   ]
 }
 EOF
 
     archive="$output_directory/$package_name.tar.gz"
     tar -C "$staging_directory" -czf "$archive" "$package_name"
-    (cd "$output_directory" && sha256sum "$(basename "$archive")" >> SHA-256SUMS)
+    printf '%s  %s\n' "$(sha256_file "$archive")" "$(basename "$archive")" >> "$output_directory/SHA-256SUMS"
 done
 
 sort -o "$output_directory/SHA-256SUMS" "$output_directory/SHA-256SUMS"

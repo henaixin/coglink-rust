@@ -5,6 +5,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      version:
+        description: Semantic release version without the leading v
+        required: true
+        type: string
       site:
         description: GitHub Environment containing CONFIG, EDGE_ENROLL, and CA_CRT
         required: true
@@ -75,9 +79,11 @@ jobs:
           EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
           CA_CRT: ${{ secrets.CA_CRT }}
           REQUIRE_CONFIG: 1
+          GPUI_REVISION: ${{ github.sha }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          version="${TAG_NAME#v}"
+          version="${{ inputs.version || github.ref_name }}"
+          version="${version#v}"
           mkdir -p dist
           scripts/package-release.sh "$version" "${{ matrix.target }}" "${{ inputs.site || 'site' }}" dist "${{ matrix.component }}"
         shell: bash
@@ -88,10 +94,10 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push'
     needs: package
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -109,4 +115,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
-        run: gh release create "$TAG_NAME" dist/*.tar.gz dist/SHA-256SUMS --verify-tag --generate-notes
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            TAG_NAME="v$INPUT_VERSION"
+          fi
+          gh release create "$TAG_NAME" dist/*.tar.gz dist/SHA-256SUMS --target "$GITHUB_SHA" --generate-notes

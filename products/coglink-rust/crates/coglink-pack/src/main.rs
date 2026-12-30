@@ -13,12 +13,23 @@ fn run() -> Result<(), ConfigError> {
     let mut arguments = env::args().skip(1);
     let command = arguments.next().unwrap_or_default();
     let component = arguments.next().unwrap_or_default();
+    let config = env::var("CONFIG").map_err(|_| ConfigError::MissingSecret("CONFIG"))?;
+    if command == "metadata" {
+        let document = coglink_config::ConfigDocument::from_yaml(&config)?;
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            document.site.id,
+            document.center.knowledge.embedding_model,
+            document.center.knowledge.embedding_dim,
+            document.center.knowledge.sqlite_vec_version,
+            document.center.knowledge.embedding_model_revision
+        );
+        return Ok(());
+    }
     if command != "render" || !matches!(component.as_str(), "center" | "client" | "edge") {
-        eprintln!("usage: coglink-pack render <center|client|edge>");
+        eprintln!("usage: coglink-pack render <center|client|edge> | metadata");
         process::exit(2);
     }
-
-    let config = env::var("CONFIG").map_err(|_| ConfigError::MissingSecret("CONFIG"))?;
     let edge_enroll = env::var("EDGE_ENROLL").ok();
     let ca_crt = env::var("CA_CRT").ok();
     let selected = match component.as_str() {

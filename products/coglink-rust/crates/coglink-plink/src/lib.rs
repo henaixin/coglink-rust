@@ -8,6 +8,8 @@ use std::sync::{Mutex, OnceLock};
 
 pub const CRATE_NAME: &str = "coglink-plink";
 pub const PLINK_VERSION: &str = "0.85";
+pub const PLINK_BINARY_SHA256: &str =
+    "57cb6ad3f02e07cafe036b26c72c396de0739fd1696f603db7fbe8a37d4f8108";
 
 #[cfg(windows)]
 mod embedded {
@@ -79,6 +81,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn release_to_cache(root: &Path, artifact: &PlinkArtifact) -> Result<PathBuf, PlinkError> {
     if artifact.version != PLINK_VERSION {
         return Err(PlinkError::UnsupportedVersion(artifact.version.clone()));
+    }
+    if artifact.sha256 != PLINK_BINARY_SHA256 {
+        return Err(PlinkError::IntegrityMismatch {
+            expected: PLINK_BINARY_SHA256.to_owned(),
+            actual: artifact.sha256.clone(),
+        });
     }
     if artifact.version.is_empty()
         || artifact.version.contains('/')
@@ -229,7 +237,7 @@ mod tests {
     #[test]
     fn cached_payload_is_verified_before_use() {
         let root = std::path::Path::new("target/test-cache");
-        let artifact = PlinkArtifact::new("0.85", b"plink".to_vec(), b"MIT".to_vec());
+        let artifact = pinned_artifact();
         let path = release_to_cache(root, &artifact).unwrap();
         assert!(verify_cached(&path, &artifact.sha256).is_ok());
         fs::write(&path, b"replaced").unwrap();
@@ -240,21 +248,22 @@ mod tests {
     }
 
     #[test]
-    fn different_payloads_use_different_cache_paths() {
+    fn different_payloads_are_rejected_by_the_trust_anchor() {
         let root = std::path::Path::new("target/test-cache");
-        let first = PlinkArtifact::new("0.85", b"first".to_vec(), b"MIT".to_vec());
-        let second = PlinkArtifact::new("0.85", b"second".to_vec(), b"MIT".to_vec());
+        let first = pinned_artifact();
         let first_path = release_to_cache(root, &first).unwrap();
-        let second_path = release_to_cache(root, &second).unwrap();
-        assert_ne!(first_path, second_path);
-        assert_eq!(fs::read(first_path).unwrap(), b"first");
-        assert_eq!(fs::read(second_path).unwrap(), b"second");
+        assert_eq!(fs::read(first_path).unwrap(), first.executable);
+        let second = PlinkArtifact::new("0.85", b"second".to_vec(), b"MIT".to_vec());
+        assert!(matches!(
+            release_to_cache(root, &second),
+            Err(PlinkError::IntegrityMismatch { .. })
+        ));
     }
 
     #[test]
     fn concurrent_releases_are_serialized() {
         let root = std::path::PathBuf::from("target/test-cache-concurrent");
-        let artifact = PlinkArtifact::new("0.85", b"plink".to_vec(), b"MIT".to_vec());
+        let artifact = pinned_artifact();
         let threads = (0..8)
             .map(|_| {
                 let root = root.clone();
@@ -265,5 +274,17 @@ mod tests {
         for thread in threads {
             assert!(thread.join().unwrap().is_ok());
         }
+    }
+
+    fn pinned_artifact() -> PlinkArtifact {
+        let root = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../third_party/putty/windows-x86_64/"
+        );
+        PlinkArtifact::new(
+            PLINK_VERSION,
+            fs::read(format!("{root}plink.exe")).unwrap(),
+            fs::read(format!("{root}LICENSE.txt")).unwrap(),
+        )
     }
 }

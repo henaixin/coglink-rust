@@ -44,8 +44,10 @@ pub fn parse_serial_params(
     input: &[u8],
 ) -> Result<SerialExecParams, ActionError> {
     let port = port.trim();
-    if port.is_empty() {
-        return Err(ActionError::InvalidParams("port is required".into()));
+    if !valid_serial_port(port) {
+        return Err(ActionError::InvalidParams(
+            "port must be a COM port or absolute path".into(),
+        ));
     }
     if baud == 0 {
         return Err(ActionError::InvalidParams(
@@ -57,6 +59,19 @@ pub fn parse_serial_params(
         baud,
         input: input.to_vec(),
     })
+}
+
+fn valid_serial_port(port: &str) -> bool {
+    if port.is_empty() || port.contains("..") {
+        return false;
+    }
+    if let Some(number) = port
+        .strip_prefix("COM")
+        .or_else(|| port.strip_prefix("com"))
+    {
+        return !number.is_empty() && number.chars().all(|character| character.is_ascii_digit());
+    }
+    port.starts_with('/')
 }
 
 pub fn serial_command(executable: impl Into<PathBuf>, params: &SerialExecParams) -> SerialCommand {
@@ -124,6 +139,9 @@ pub fn execute_serial_verified(
     params: &SerialExecParams,
 ) -> Result<ActionResult, ActionError> {
     let executable = executable.into();
+    if !cfg!(windows) {
+        return Err(ActionError::Unsupported);
+    }
     verify_cached(&executable, expected_sha256).map_err(|error| {
         ActionError::Io(format!("serial_exec Plink integrity check failed: {error}"))
     })?;
@@ -144,6 +162,16 @@ mod tests {
             parse_serial_params("COM1", 0, b""),
             Err(ActionError::InvalidParams(_))
         ));
+        for port in ["../COM3", "COM3/../../etc", "not-a-port", "COM3 extra"] {
+            assert!(matches!(
+                parse_serial_params(port, 115200, b""),
+                Err(ActionError::InvalidParams(_))
+            ));
+        }
+        assert_eq!(
+            parse_serial_params("  COM3  ", 115200, b"").unwrap().port,
+            "COM3"
+        );
     }
 
     #[test]

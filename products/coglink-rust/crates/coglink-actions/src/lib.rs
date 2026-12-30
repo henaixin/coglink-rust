@@ -1,4 +1,137 @@
-//! Shared coglink-actions primitives.
+//! Action contracts shared by Edge and Client.
 
-/// Marker for the initial workspace skeleton.
+use coglink_plink::SerialCommand;
+use std::path::PathBuf;
+
 pub const CRATE_NAME: &str = "coglink-actions";
+pub const SERIAL_EXEC: &str = "serial_exec";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerialExecParams {
+    pub port: String,
+    pub baud: u32,
+    pub input: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionError {
+    InvalidParams(String),
+    Unsupported,
+    Io(String),
+}
+
+impl std::fmt::Display for ActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidParams(message) => write!(f, "invalid serial_exec parameters: {message}"),
+            Self::Unsupported => f.write_str("serial_exec is unavailable on this platform"),
+            Self::Io(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for ActionError {}
+
+pub fn parse_serial_params(
+    port: &str,
+    baud: u32,
+    input: &[u8],
+) -> Result<SerialExecParams, ActionError> {
+    let port = port.trim();
+    if port.is_empty() {
+        return Err(ActionError::InvalidParams("port is required".into()));
+    }
+    if baud == 0 {
+        return Err(ActionError::InvalidParams(
+            "baud must be greater than zero".into(),
+        ));
+    }
+    Ok(SerialExecParams {
+        port: port.into(),
+        baud,
+        input: input.to_vec(),
+    })
+}
+
+pub fn serial_command(executable: impl Into<PathBuf>, params: &SerialExecParams) -> SerialCommand {
+    SerialCommand::new(executable, &params.port, params.baud)
+}
+
+pub fn execute_serial(
+    executable: impl Into<PathBuf>,
+    params: &SerialExecParams,
+) -> Result<ActionResult, ActionError> {
+    if !cfg!(windows) {
+        return Err(ActionError::Unsupported);
+    }
+    let command = serial_command(executable, params);
+    let mut child = std::process::Command::new(command.executable)
+        .args(command.args)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| ActionError::Io(format!("serial_exec failed to start: {error}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(&params.input)
+            .map_err(|error| ActionError::Io(format!("serial_exec failed to write: {error}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| ActionError::Io(format!("serial_exec failed to finish: {error}")))?;
+    Ok(ActionResult {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        exit_code: output.status.code(),
+    })
+}
+
+/// Capabilities advertised in the WebSocket register message.
+pub fn capabilities() -> Vec<String> {
+    let mut values = vec![SERIAL_EXEC.to_owned()];
+    values.push(format!("serial_exec={}", cfg!(windows)));
+    values.push(format!("os={}", std::env::consts::OS));
+    values.push(format!("arch={}", std::env::consts::ARCH));
+    values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_params_reject_missing_port_and_zero_baud() {
+        assert!(matches!(
+            parse_serial_params("", 115200, b""),
+            Err(ActionError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            parse_serial_params("COM1", 0, b""),
+            Err(ActionError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn capabilities_mark_serial_unsupported_off_windows() {
+        if !cfg!(windows) {
+            assert!(capabilities().contains(&"serial_exec=false".to_owned()));
+        }
+    }
+
+    #[test]
+    fn serial_execution_is_unavailable_off_windows() {
+        let params = parse_serial_params("COM1", 115200, b"ping").unwrap();
+        if !cfg!(windows) {
+            assert_eq!(
+                execute_serial("plink.exe", &params),
+                Err(ActionError::Unsupported)
+            );
+        }
+    }
+}

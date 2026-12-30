@@ -200,7 +200,7 @@ impl Serialize for ErrorObject {
             state.serialize_field("hint", hint)?;
         }
         if let Some(details) = &self.details {
-            state.serialize_field("details", &sanitize_details(details.clone()))?;
+            state.serialize_field("details", details)?;
         }
         state.end()
     }
@@ -319,20 +319,20 @@ fn sanitize_details(value: serde_json::Value) -> serde_json::Value {
 }
 fn redact_text(input: &str) -> String {
     use regex::Regex;
-    let bearer = Regex::new(r"(?i)\b(bearer)\s+([A-Za-z0-9\-._~+/=]{4,})").unwrap();
-    let key_value = Regex::new(r#"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key)\b("?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)"#).unwrap();
+    let bearer = Regex::new(r"(?i)\b(bearer)[\s\x1c-\x1f]+([A-Za-z0-9\-._~+/=]{4,})").unwrap();
+    let key_value = Regex::new(r#"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key)\b("?)([\s\x1c-\x1f]*[:=][\s\x1c-\x1f]*)("[^"]*"|'[^']*'|[^\s\x1c-\x1f,;&]+)"#).unwrap();
     let url_credentials =
         Regex::new(r"(?P<prefix>[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]+:)(?P<password>[^@\s/]+)@")
             .unwrap();
-    let masked = bearer.replace_all(input, |captures: &regex::Captures| {
+    let masked = url_credentials.replace_all(input, |captures: &regex::Captures| {
+        format!("{}******@", &captures["prefix"])
+    });
+    let masked = bearer.replace_all(&masked, |captures: &regex::Captures| {
         format!("{} ******", &captures[1])
     });
-    let masked = key_value.replace_all(&masked, |captures: &regex::Captures| {
-        format!("{}{}{}******", &captures[1], &captures[2], &captures[3])
-    });
-    url_credentials
+    key_value
         .replace_all(&masked, |captures: &regex::Captures| {
-            format!("{}******@", &captures["prefix"])
+            format!("{}{}{}******", &captures[1], &captures[2], &captures[3])
         })
         .into_owned()
 }

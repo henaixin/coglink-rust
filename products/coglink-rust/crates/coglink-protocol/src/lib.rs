@@ -140,5 +140,17 @@ mod tests {
         assert_eq!(details["a"], "token=******\ntoken=******");
         assert_eq!(details["b"], "(Bearer ******)");
         assert_eq!(details["c"], "api-key=******");
+        let combined = serde_json::json!({"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r1","details":{"note":"Bearer https://user:pw@host/path"}});
+        let combined: ErrorObject = serde_json::from_value(combined).unwrap();
+        assert_eq!(
+            combined.details().unwrap()["note"],
+            "Bearer ******://user:******@host/path"
+        );
+        let single = serde_json::json!({"code":"E_NOT_FOUND","message":"missing","retryable":false,"source":"center","request_id":"r1","details":{"note":"token=abc\ntoken=def"}});
+        let single: ErrorObject = serde_json::from_value(single).unwrap();
+        assert_eq!(
+            serde_json::to_value(single).unwrap()["details"]["note"],
+            "token=******\ntoken=******"
+        );
     }
 }

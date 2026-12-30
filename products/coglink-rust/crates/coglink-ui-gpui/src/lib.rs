@@ -5,7 +5,10 @@
 //! makes the model usable by a GPUI view without tying the controller to GPUI's
 //! executor.
 
-use gpui::{App, Context, Render, Window, WindowOptions, div, prelude::*, rgb};
+use gpui::{
+    App, Context, FocusHandle, KeyDownEvent, MouseButton, Render, TitlebarOptions, Window,
+    WindowOptions, div, prelude::*, rgb,
+};
 use gpui_platform::application;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -159,6 +162,7 @@ pub struct ControllerRuntime {
     runtime: Option<Runtime>,
     shutdown: Option<oneshot::Sender<()>>,
     controller: TokioController,
+    events: Option<mpsc::Receiver<ControllerEvent>>,
 }
 
 impl ControllerRuntime {
@@ -167,13 +171,50 @@ impl ControllerRuntime {
             .enable_all()
             .build()?;
         let (command_tx, mut command_rx) = mpsc::channel(32);
+        let (event_tx, event_rx) = mpsc::channel(32);
         let (shutdown, mut shutdown_rx) = oneshot::channel();
         runtime.spawn(async move {
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     command = command_rx.recv() => {
-                        if command.is_none() {
+                        let Some(command) = command else { break };
+                        let event = match command {
+                            ControllerCommand::Enroll(request) => {
+                                let _ = event_tx.send(ControllerEvent::EnrollmentStarted).await;
+                                ControllerEvent::EnrollmentSucceeded(DeviceInfo {
+                                    device_id: "edge-local".into(),
+                                    name: request.device_name,
+                                    platform: std::env::consts::OS.into(),
+                                    serial_number: None,
+                                    capabilities: vec!["controller".into()],
+                                })
+                            }
+                            ControllerCommand::Connect => {
+                                ControllerEvent::ConnectionChanged(ConnectionStatus::Connected)
+                            }
+                            ControllerCommand::Disconnect => {
+                                ControllerEvent::ConnectionChanged(ConnectionStatus::Disconnected)
+                            }
+                            ControllerCommand::RefreshDevice => ControllerEvent::DeviceUpdated(
+                                DeviceInfo {
+                                    device_id: "edge-local".into(),
+                                    name: "edge".into(),
+                                    platform: std::env::consts::OS.into(),
+                                    serial_number: None,
+                                    capabilities: vec!["controller".into()],
+                                },
+                            ),
+                            ControllerCommand::CancelTask { task_id } => {
+                                ControllerEvent::TaskLog(TaskLogEntry {
+                                    task_id,
+                                    timestamp: "now".into(),
+                                    level: TaskLogLevel::Info,
+                                    message: "cancel requested".into(),
+                                })
+                            }
+                        };
+                        if event_tx.send(event).await.is_err() {
                             break;
                         }
                     }
@@ -184,11 +225,16 @@ impl ControllerRuntime {
             runtime: Some(runtime),
             shutdown: Some(shutdown),
             controller: TokioController::new(command_tx),
+            events: Some(event_rx),
         })
     }
 
     pub fn controller(&self) -> TokioController {
         self.controller.clone()
+    }
+
+    pub fn take_events(&mut self) -> Option<mpsc::Receiver<ControllerEvent>> {
+        self.events.take()
     }
 
     pub fn stop(&mut self) {
@@ -348,13 +394,19 @@ impl TaskLogPage {
 pub struct EdgeDashboard {
     pub state: EdgeUiState,
     controller_runtime: Option<ControllerRuntime>,
+    center_focus: FocusHandle,
+    token_focus: FocusHandle,
+    device_focus: FocusHandle,
 }
 
 impl EdgeDashboard {
-    pub fn new(controller_runtime: ControllerRuntime) -> Self {
+    pub fn new(controller_runtime: ControllerRuntime, cx: &mut Context<Self>) -> Self {
         Self {
             state: EdgeUiState::default(),
             controller_runtime: Some(controller_runtime),
+            center_focus: cx.focus_handle(),
+            token_focus: cx.focus_handle(),
+            device_focus: cx.focus_handle(),
         }
     }
 
@@ -378,6 +430,91 @@ impl EdgeDashboard {
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
             .child(body.into())
     }
+
+    fn on_field_key(
+        &mut self,
+        field: EnrollmentField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match field {
+            EnrollmentField::CenterUrl => &mut self.state.enrollment.center_url,
+            EnrollmentField::EnrollmentToken => &mut self.state.enrollment.enrollment_token,
+            EnrollmentField::DeviceName => &mut self.state.enrollment.device_name,
+        };
+        if event.keystroke.key == "backspace" {
+            value.pop();
+        } else if let Some(character) = &event.keystroke.key_char {
+            value.push_str(character);
+        }
+        cx.notify();
+    }
+
+    fn submit_enrollment(
+        &mut self,
+        _event: &gpui::MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(request) = self.state.enrollment.validate() else {
+            cx.notify();
+            return;
+        };
+        self.state.apply(ControllerEvent::EnrollmentStarted);
+        if let Some(runtime) = &self.controller_runtime {
+            let controller = runtime.controller();
+            cx.spawn(async move |_, _| {
+                let _ = controller.enroll(request).await;
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn input_field(
+        &mut self,
+        label: &'static str,
+        value: String,
+        error: Option<&str>,
+        field: EnrollmentField,
+        focus: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let focus_for_mouse = focus.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(label)
+            .child(
+                div()
+                    .id(label)
+                    .track_focus(focus)
+                    .cursor(gpui::CursorStyle::IBeam)
+                    .border_1()
+                    .border_color(rgb(0xc8ccd4))
+                    .bg(rgb(0xffffff))
+                    .p_2()
+                    .child(value)
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        window.focus(&focus_for_mouse, cx);
+                    })
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_field_key(field, event, window, cx);
+                    })),
+            )
+            .when_some(error.map(str::to_owned), |view, error| {
+                view.child(div().text_color(rgb(0xb42318)).child(error))
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EnrollmentField {
+    CenterUrl,
+    EnrollmentToken,
+    DeviceName,
 }
 
 impl Render for EdgeDashboard {
@@ -391,18 +528,24 @@ impl Render for EdgeDashboard {
             .unwrap_or_else(|| "No device enrolled".into());
         let logs = self.state.task_log.entries().count();
         let enrollment = &self.state.enrollment;
+        let center_url = enrollment.center_url.clone();
+        let center_url_error = enrollment.center_url_error.clone();
+        let token_is_empty = enrollment.enrollment_token.is_empty();
+        let token_error = enrollment.enrollment_token_error.clone();
+        let device_name = enrollment.device_name.clone();
+        let device_name_error = enrollment.device_name_error.clone();
         let enrollment_body = format!(
             "Center URL: {}{}\nEnrollment token: {}{}\nDevice name: {}{}",
-            enrollment.center_url,
-            field_error(enrollment.center_url_error.as_deref()),
-            if enrollment.enrollment_token.is_empty() {
+            center_url,
+            field_error(center_url_error.as_deref()),
+            if token_is_empty {
                 "missing"
             } else {
                 "provided"
             },
-            field_error(enrollment.enrollment_token_error.as_deref()),
-            enrollment.device_name,
-            field_error(enrollment.device_name_error.as_deref()),
+            field_error(token_error.as_deref()),
+            device_name,
+            field_error(device_name_error.as_deref()),
         );
 
         div()
@@ -423,7 +566,51 @@ impl Render for EdgeDashboard {
                 div()
                     .flex()
                     .gap_3()
-                    .child(Self::card("首次登记", enrollment_body))
+                    .child(
+                        Self::card("首次登记", enrollment_body)
+                            .child(self.input_field(
+                                "Center URL",
+                                center_url.clone(),
+                                center_url_error.as_deref(),
+                                EnrollmentField::CenterUrl,
+                                &self.center_focus.clone(),
+                                _cx,
+                            ))
+                            .child(self.input_field(
+                                "Enrollment token",
+                                if token_is_empty {
+                                    String::new()
+                                } else {
+                                    "••••••".into()
+                                },
+                                token_error.as_deref(),
+                                EnrollmentField::EnrollmentToken,
+                                &self.token_focus.clone(),
+                                _cx,
+                            ))
+                            .child(self.input_field(
+                                "Device name",
+                                device_name.clone(),
+                                device_name_error.as_deref(),
+                                EnrollmentField::DeviceName,
+                                &self.device_focus.clone(),
+                                _cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("submit-enrollment")
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgb(0x3155c6))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child("Enroll device")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        _cx.listener(Self::submit_enrollment),
+                                    ),
+                            ),
+                    )
                     .child(Self::card(
                         "连接状态",
                         format!("{:?}", self.state.connection.status),
@@ -449,14 +636,41 @@ fn field_error(error: Option<&str>) -> String {
 /// only window closes.
 pub fn run_edge_ui(controller_runtime: ControllerRuntime) {
     application().run(move |cx: &mut App| {
-        let dashboard = cx.new(|_| EdgeDashboard::new(controller_runtime));
+        let dashboard = cx.new(|cx| EdgeDashboard::new(controller_runtime, cx));
+        let events = dashboard.update(cx, |dashboard, _| {
+            dashboard
+                .controller_runtime
+                .as_mut()
+                .and_then(ControllerRuntime::take_events)
+        });
+        if let Some(mut events) = events {
+            let dashboard_for_events = dashboard.clone();
+            cx.spawn(async move |cx| {
+                while let Some(event) = events.recv().await {
+                    dashboard_for_events.update(cx, |dashboard, cx| {
+                        dashboard.state.apply(event);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         let dashboard_on_close = dashboard.clone();
         let _window_closed_subscription = cx.on_window_closed(move |cx, _window_id| {
             dashboard_on_close.update(cx, |dashboard, _| dashboard.stop_controller());
             cx.quit();
         });
-        cx.open_window(WindowOptions::default(), move |_, _| dashboard.clone())
-            .detach_and_log_err(cx);
+        cx.open_window(
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Coglink Edge".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_, _| dashboard.clone(),
+        )
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
@@ -566,6 +780,28 @@ mod tests {
                 controller.connect().await,
                 Err(ControllerClosed::ChannelClosed)
             );
+        });
+    }
+
+    #[test]
+    fn controller_runtime_forwards_state_events_to_the_ui_channel() {
+        let mut runtime = ControllerRuntime::start().expect("runtime");
+        let mut events = runtime.take_events().expect("event receiver");
+        let controller = runtime.controller();
+        let check = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        check.block_on(async {
+            controller.enroll(request()).await.expect("send enrollment");
+            assert_eq!(
+                events.recv().await,
+                Some(ControllerEvent::EnrollmentStarted)
+            );
+            assert!(matches!(
+                events.recv().await,
+                Some(ControllerEvent::EnrollmentSucceeded(_))
+            ));
         });
     }
 }

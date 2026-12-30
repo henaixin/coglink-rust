@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "coglink-actions"
+version = "0.1.0"
+
+[[package]]
 name = "coglink-center"
 version = "0.1.0"
 dependencies = [
@@ -31,5 +35,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "coglink-identity"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-kb-center"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-kb-local"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-kb-tokenizer"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-pack"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-plink"
+version = "0.1.0"
+
+[[package]]
 name = "coglink-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-runner"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-storage-pg"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-storage-sqlite"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-transport"
+version = "0.1.0"
+
+[[package]]
+name = "coglink-ui-gpui"
 version = "0.1.0"

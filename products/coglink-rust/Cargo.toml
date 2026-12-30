@@ -1,11 +1,23 @@
 [workspace]
 resolver = "3"
 members = [
+    "apps/coglink-center",
+    "apps/coglink-client",
+    "apps/coglink-edge",
+    "crates/coglink-actions",
     "crates/coglink-config",
+    "crates/coglink-identity",
+    "crates/coglink-kb-center",
+    "crates/coglink-kb-local",
+    "crates/coglink-kb-tokenizer",
+    "crates/coglink-pack",
+    "crates/coglink-plink",
     "crates/coglink-protocol",
-    "crates/coglink-center",
-    "crates/coglink-client",
-    "crates/coglink-edge",
+    "crates/coglink-runner",
+    "crates/coglink-storage-pg",
+    "crates/coglink-storage-sqlite",
+    "crates/coglink-transport",
+    "crates/coglink-ui-gpui",
 ]
 
 [workspace.package]

@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-coglink-config = { path = "../coglink-config" }
-coglink-protocol = { path = "../coglink-protocol" }
+coglink-config = { path = "../../crates/coglink-config" }
+coglink-protocol = { path = "../../crates/coglink-protocol" }
 
 [lints]
 workspace = true

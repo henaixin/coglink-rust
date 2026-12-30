@@ -4,7 +4,7 @@
 //! one transaction. Dynamic SQL keeps builds independent of a development DB.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Row as SqliteRow, types::ValueRef};
+use rusqlite::{Connection, OpenFlags, Row as SqliteRow, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -176,7 +176,7 @@ impl TaskRepository<'_> {
         let event_type = if terminal { "late_result" } else { "result" };
         if !terminal {
             sqlx::query(
-                "UPDATE forward.task SET status = $2, result = $3, error_code = $4, updated_at = now()
+                "UPDATE forward.task SET status = $2, result = $3, error_code = $4, finished_at = now(), updated_at = now()
                  WHERE task_id = $1",
             )
             .bind(&task_id)
@@ -187,8 +187,9 @@ impl TaskRepository<'_> {
             .await?;
         }
         sqlx::query(
-            "INSERT INTO forward.task_event (task_id, event_type, payload) VALUES ($1, $2, $3)",
+            "INSERT INTO forward.task_event (event_id, task_id, event_type, payload) VALUES ($1, $2, $3, $4)",
         )
+        .bind(Uuid::new_v4().to_string())
         .bind(&task_id)
         .bind(event_type)
         .bind(event_payload)
@@ -482,7 +483,13 @@ fn summarize_legacy_record(record: &LegacyRecord, row_count: u64) -> TableImport
     let mut hasher = Sha256::new();
     for row in &record.values {
         hasher.update(format!("{row:?}").as_bytes());
-        if !primary_key.is_empty()
+        if record.table == "kb_release_file" {
+            if let (Some(release_id), Some(path)) =
+                (text(record, row, "release_id"), text(record, row, "path"))
+            {
+                keys.insert(format!("{release_id}\0{path}"));
+            }
+        } else if !primary_key.is_empty()
             && let Some(value) = text(record, row, primary_key)
         {
             keys.insert(value);
@@ -506,7 +513,7 @@ enum LegacyValue {
 }
 
 fn read_legacy_rows(path: &Path) -> Result<Vec<LegacyRecord>, rusqlite::Error> {
-    let connection = Connection::open(path)?;
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut names = connection.prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )?;
@@ -625,6 +632,10 @@ fn json_value(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> Value
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
 }
 
+fn optional_json_value(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> Option<Value> {
+    text(record, row, column).and_then(|value| serde_json::from_str(&value).ok())
+}
+
 fn bytes(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> Vec<u8> {
     match value(record, row, column) {
         Some(LegacyValue::Blob(value)) => value.clone(),
@@ -641,6 +652,15 @@ fn integer(record: &LegacyRecord, row: &[LegacyValue], column: &str, default: i6
         Some(LegacyValue::Real(value)) => *value as i64,
         Some(LegacyValue::Text(value)) => value.parse().unwrap_or(default),
         _ => default,
+    }
+}
+
+fn optional_integer(record: &LegacyRecord, row: &[LegacyValue], column: &str) -> Option<i64> {
+    match value(record, row, column) {
+        Some(LegacyValue::Integer(value)) => Some(*value),
+        Some(LegacyValue::Real(value)) => Some(*value as i64),
+        Some(LegacyValue::Text(value)) => value.parse().ok(),
+        _ => None,
     }
 }
 
@@ -845,9 +865,9 @@ async fn import_task(
     .bind(required_text(record, row, "status"))
     .bind(text(record, row, "outcome"))
     .bind(text(record, row, "error_code"))
-    .bind(json_value(record, row, "error_json"))
-    .bind(integer(record, row, "exit_code", 0))
-    .bind(integer(record, row, "duration_ms", 0))
+    .bind(optional_json_value(record, row, "error_json"))
+    .bind(optional_integer(record, row, "exit_code"))
+    .bind(optional_integer(record, row, "duration_ms"))
     .bind(timestamp(record, row, "cancel_requested_at"))
     .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
     .bind(timestamp(record, row, "dispatched_at"))
@@ -915,13 +935,17 @@ async fn import_kb_blob(
 ) -> Result<u64, sqlx::Error> {
     let md5 = required_text(record, row, "md5");
     let content = bytes(record, row, "content");
+    let mut hasher = Sha256::new();
+    hasher.update(&content);
+    let sha256 = format!("{:x}", hasher.finalize());
     Ok(sqlx::query(
         "INSERT INTO knowledge.blob (blob_id,md5,content,size,sha256,created_at)
-         VALUES ($1,$1,$2,$3,$1,$4) ON CONFLICT DO NOTHING",
+         VALUES ($1,$1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
     )
     .bind(&md5)
     .bind(content)
     .bind(integer(record, row, "size", 0))
+    .bind(sha256)
     .bind(timestamp(record, row, "created_at").unwrap_or_else(Utc::now))
     .execute(&mut **tx)
     .await?

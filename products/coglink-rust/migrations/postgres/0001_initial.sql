@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS admin.user (
     role TEXT NOT NULL DEFAULT 'viewer',
     disabled BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_login_at TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS admin.session (
     session_id TEXT PRIMARY KEY,
@@ -88,7 +89,7 @@ CREATE TABLE IF NOT EXISTS forward.edge_enroll_token (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS forward.edge_enroll_event (
-    event_id BIGSERIAL PRIMARY KEY,
+    event_id TEXT PRIMARY KEY,
     token_id TEXT,
     device_id TEXT,
     enroll_id TEXT,
@@ -101,33 +102,54 @@ CREATE TABLE IF NOT EXISTS forward.edge_enroll_event (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS forward.task (
-    task_id UUID PRIMARY KEY,
+    task_id TEXT PRIMARY KEY,
     principal_id TEXT NOT NULL,
+    request_id TEXT,
+    client_id TEXT,
+    device_id TEXT,
+    conn_id TEXT,
     action TEXT NOT NULL,
     input JSONB NOT NULL DEFAULT '{}',
+    params_md5 TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending','dispatched','running','succeeded','failed','timeout_not_started','timeout_unknown','cancelled')),
+    outcome TEXT,
     deadline_at TIMESTAMPTZ,
     result JSONB,
     error_code TEXT,
+    error_json JSONB,
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    cancel_requested_at TIMESTAMPTZ,
+    dispatched_at TIMESTAMPTZ,
+    started_at TIMESTAMPTZ,
+    last_progress_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_task_principal_created ON forward.task(principal_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_status ON forward.task(status);
 CREATE TABLE IF NOT EXISTS forward.task_event (
-    event_id BIGSERIAL PRIMARY KEY,
-    task_id UUID NOT NULL REFERENCES forward.task(task_id) ON DELETE CASCADE,
+    event_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES forward.task(task_id) ON DELETE CASCADE,
     event_type TEXT NOT NULL,
+    phase TEXT,
+    data_json JSONB NOT NULL DEFAULT '{}',
     payload JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_task_event_task ON forward.task_event(task_id, event_id);
 CREATE TABLE IF NOT EXISTS forward.task_output (
-    output_id BIGSERIAL PRIMARY KEY,
-    task_id UUID NOT NULL REFERENCES forward.task(task_id) ON DELETE CASCADE,
+    output_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL UNIQUE REFERENCES forward.task(task_id) ON DELETE CASCADE,
     stream TEXT NOT NULL,
     content TEXT NOT NULL,
     sequence BIGINT NOT NULL,
+    head BYTEA,
+    tail BYTEA,
+    md5 TEXT,
+    size BIGINT NOT NULL DEFAULT 0,
+    file_path TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(task_id, stream, sequence)
 );
@@ -183,12 +205,21 @@ CREATE TABLE IF NOT EXISTS knowledge.change_log (
 );
 CREATE TABLE IF NOT EXISTS knowledge.blob (
     blob_id TEXT PRIMARY KEY,
+    md5 TEXT UNIQUE,
     content BYTEA NOT NULL,
+    size BIGINT NOT NULL DEFAULT 0,
     sha256 TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS knowledge.release (
     release_id TEXT PRIMARY KEY,
+    major INTEGER,
+    minor INTEGER,
+    version TEXT UNIQUE,
+    base_version TEXT,
+    summary TEXT,
+    manifest_md5 TEXT,
+    created_by TEXT,
     revision BIGINT NOT NULL,
     metadata JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -197,30 +228,54 @@ CREATE TABLE IF NOT EXISTS knowledge.release_file (
     release_id TEXT NOT NULL REFERENCES knowledge.release(release_id) ON DELETE CASCADE,
     path TEXT NOT NULL,
     blob_id TEXT REFERENCES knowledge.blob(blob_id),
+    blob_md5 TEXT,
+    size BIGINT,
     PRIMARY KEY (release_id, path)
 );
 CREATE TABLE IF NOT EXISTS knowledge.submission (
     submission_id TEXT PRIMARY KEY,
+    node_id TEXT,
+    base_version TEXT,
+    summary TEXT,
+    dedupe_key TEXT,
     principal_id TEXT,
     status TEXT NOT NULL,
     payload JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at TIMESTAMPTZ,
+    reviewed_by TEXT,
+    review_comment TEXT,
+    staged_at TIMESTAMPTZ,
+    staged_revision BIGINT,
+    published_version TEXT
 );
 CREATE TABLE IF NOT EXISTS knowledge.node (
     node_id TEXT PRIMARY KEY,
     parent_id TEXT REFERENCES knowledge.node(node_id) ON DELETE CASCADE,
     kind TEXT NOT NULL,
     title TEXT,
+    name TEXT,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
     content TEXT,
     metadata JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS knowledge.sync_event (
-    sync_event_id BIGSERIAL PRIMARY KEY,
-    revision BIGINT NOT NULL,
+    sync_event_id TEXT PRIMARY KEY,
+    revision BIGINT NOT NULL DEFAULT 0,
+    node_id TEXT,
+    request_id TEXT,
     operation TEXT NOT NULL,
+    kind TEXT,
+    from_version TEXT,
+    to_version TEXT,
+    mode TEXT,
+    status TEXT,
+    error_code TEXT,
+    bytes BIGINT,
+    duration_ms BIGINT,
     payload JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

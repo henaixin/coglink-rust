@@ -65,10 +65,8 @@ fn valid_serial_port(port: &str) -> bool {
     if port.is_empty() || port.contains("..") {
         return false;
     }
-    if let Some(number) = port
-        .strip_prefix("COM")
-        .or_else(|| port.strip_prefix("com"))
-    {
+    if port.len() >= 4 && port[..3].eq_ignore_ascii_case("COM") {
+        let number = &port[3..];
         return !number.is_empty() && number.chars().all(|character| character.is_ascii_digit());
     }
     port.starts_with('/')

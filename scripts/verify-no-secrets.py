@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -25,6 +26,21 @@ def clean_value(value: bytes) -> bytes:
 
 def config_values(config: str) -> set[bytes]:
     values = set()
+
+    def add_text(value: str) -> None:
+        value = re.split(r"\s+#", value, maxsplit=1)[0].strip().strip("{},")
+        if not value or value in PLACEHOLDERS or value in {"|", ">"}:
+            return
+        if value[:1] in {"'", '"'}:
+            try:
+                decoded = ast.literal_eval(value)
+                if isinstance(decoded, str):
+                    value = decoded
+            except (SyntaxError, ValueError):
+                pass
+        values.add(value.encode())
+        values.update(token.encode() for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.:/+=@-]{3,}", value))
+
     try:
         parsed = json.loads(config)
     except json.JSONDecodeError:
@@ -41,15 +57,23 @@ def config_values(config: str) -> set[bytes]:
                 collect_json(nested)
 
     collect_json(parsed)
-    for line in config.splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        if not re.search(r"secret|token|password|authorization|ca[_-]?pem|enroll", key, re.IGNORECASE):
-            continue
-        value_bytes = clean_value(re.split(r"\s+#", value, maxsplit=1)[0].encode())
-        if value_bytes and value_bytes.decode(errors="ignore") not in PLACEHOLDERS and value_bytes not in {b"|", b">"}:
-            values.add(value_bytes)
+    sensitive = re.compile(
+        r"(?m)^(?P<indent>[ \t]*)[\"']?[A-Za-z0-9_-]*(?:secret|token|password|authorization|ca[_-]?pem|enroll)[A-Za-z0-9_-]*[\"']?\s*:\s*(?P<value>.*)$",
+        re.IGNORECASE,
+    )
+    lines = config.splitlines()
+    for match in sensitive.finditer(config):
+        value = match.group("value")
+        add_text(value)
+        if value.strip() in {"|", ">", "|-", ">-", "|+", ">+"}:
+            indent = len(match.group("indent").replace("\t", "    "))
+            line_index = config.count("\n", 0, match.start())
+            for continuation in lines[line_index + 1 :]:
+                if continuation.strip() and len(continuation) - len(continuation.lstrip()) <= indent:
+                    break
+                add_text(continuation.strip())
+    for match in KEY_VALUE.finditer(config.encode()):
+        add_text(match.group(2).decode(errors="ignore"))
     return values
 
 

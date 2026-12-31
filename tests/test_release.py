@@ -129,3 +129,15 @@ def test_config_secret_values_support_json_and_inline_comments(tmp_path: Path) -
     ):
         result = subprocess.run(scanner, check=False, env={**os.environ, "CONFIG": config})
         assert result.returncode == 1
+
+
+def test_placeholder_chomp_markers_do_not_fail_clean_archives(tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    result = run("package-skill", "client-skill", "2.3.0", "skills", str(dist))
+    assert result.returncode == 0, result.stderr
+    scan = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "verify-no-secrets.py"), str(dist)],
+        check=False,
+        env={**os.environ, "CONFIG": "session_secret: |-\n  change-me\n"},
+    )
+    assert scan.returncode == 0

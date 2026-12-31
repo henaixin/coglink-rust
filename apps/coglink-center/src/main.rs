@@ -1,47 +1,33 @@
 use axum::{Json, Router, http::StatusCode, routing::post};
-use coglink_config::RuntimeConfig;
-use coglink_protocol::ServiceIdentity;
-use serde::{Deserialize, Serialize};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use coglink_config::{ConfigDocument, RuntimeConfig};
+use coglink_protocol::{QueryEmbeddingRequest, QueryEmbeddingResponse, ServiceIdentity};
+use serde_json::json;
 
 const EMBEDDING_MODEL: &str = "coglink-embedding";
 const EMBEDDING_MODEL_REVISION: &str = "v1";
 const EMBEDDING_DIMENSION: usize = 1536;
 
-#[derive(Debug, Deserialize)]
-struct QueryEmbeddingRequest {
-    text: String,
-    embedding_model: Option<String>,
-    embedding_dim: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-struct QueryEmbeddingResponse {
-    embedding_model: String,
-    embedding_model_revision: String,
-    embedding_dim: usize,
-    vector_format: String,
-    embedding: Vec<f32>,
-}
-
 async fn query_embedding(
     Json(request): Json<QueryEmbeddingRequest>,
-) -> Result<Json<QueryEmbeddingResponse>, StatusCode> {
-    if request
-        .embedding_model
-        .as_deref()
-        .is_some_and(|model| model != EMBEDDING_MODEL)
-        || request
-            .embedding_dim
-            .is_some_and(|dimension| dimension != EMBEDDING_DIMENSION)
-    {
-        return Err(StatusCode::BAD_REQUEST);
+) -> Result<Json<QueryEmbeddingResponse>, (StatusCode, Json<serde_json::Value>)> {
+    if request.embedding_model != EMBEDDING_MODEL || request.embedding_dim != EMBEDDING_DIMENSION {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"embedding model or dimension mismatch"})),
+        ));
     }
+    let embedding = deterministic_embedding(&request.text);
+    let bytes = embedding
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect::<Vec<_>>();
     Ok(Json(QueryEmbeddingResponse {
         embedding_model: EMBEDDING_MODEL.into(),
         embedding_model_revision: EMBEDDING_MODEL_REVISION.into(),
         embedding_dim: EMBEDDING_DIMENSION,
         vector_format: "f32le".into(),
-        embedding: deterministic_embedding(&request.text),
+        embedding: STANDARD.encode(bytes),
     }))
 }
 
@@ -63,11 +49,15 @@ fn router() -> Router {
 #[tokio::main]
 async fn main() {
     let config = RuntimeConfig::default();
+    let document = ConfigDocument::default_for(&config.environment);
     let identity = ServiceIdentity::new("coglink-center");
     println!("{} ready for {}", identity.name, config.environment);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8181")
-        .await
-        .expect("bind Center HTTP listener");
+    let listener = tokio::net::TcpListener::bind((
+        document.center.server.host.as_str(),
+        document.center.server.port,
+    ))
+    .await
+    .expect("bind Center HTTP listener");
     axum::serve(listener, router())
         .await
         .expect("serve Center HTTP routes");

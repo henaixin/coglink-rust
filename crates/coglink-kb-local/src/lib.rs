@@ -1,6 +1,7 @@
 //! Client-side FTS5, vector and hybrid knowledge search.
 
 use coglink_kb_tokenizer::tokenize;
+use coglink_protocol::{QueryEmbeddingRequest, QueryEmbeddingResponse};
 use coglink_storage_sqlite::{SqliteKnowledgeStore, StoredDocument};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,18 +37,6 @@ pub struct SearchFilter {
 pub struct QueryEmbeddingCache {
     entries: BTreeMap<String, (Instant, Vec<f32>)>,
     ttl: Duration,
-}
-
-#[derive(Serialize)]
-struct QueryEmbeddingRequest<'a> {
-    text: &'a str,
-    embedding_model: &'a str,
-    embedding_dim: usize,
-}
-
-#[derive(Deserialize)]
-struct QueryEmbeddingResponse {
-    embedding: Vec<f32>,
 }
 
 pub struct RemoteQueryEmbeddingClient {
@@ -87,8 +76,8 @@ impl RemoteQueryEmbeddingClient {
             .post(&self.endpoint)
             .timeout(self.timeout)
             .json(&QueryEmbeddingRequest {
-                text: query,
-                embedding_model: &self.model,
+                text: query.to_owned(),
+                embedding_model: self.model.clone(),
                 embedding_dim: self.dimensions,
             })
             .send()
@@ -99,14 +88,23 @@ impl RemoteQueryEmbeddingClient {
             .json::<QueryEmbeddingResponse>()
             .await
             .ok()?;
-        if response.embedding.len() != self.dimensions {
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            response.embedding,
+        )
+        .ok()?;
+        let (chunks, remainder) = bytes.as_chunks::<4>();
+        if !remainder.is_empty() || chunks.len() != self.dimensions {
             return None;
         }
-        self.cache.entries.insert(
-            query.to_owned(),
-            (Instant::now(), response.embedding.clone()),
-        );
-        Some(response.embedding)
+        let embedding = chunks
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect::<Vec<_>>();
+        self.cache
+            .entries
+            .insert(query.to_owned(), (Instant::now(), embedding.clone()));
+        Some(embedding)
     }
 }
 
@@ -206,6 +204,16 @@ impl LocalKnowledgeIndex {
     }
     pub fn apply(&mut self, document: &StoredDocument) -> Result<(), SearchError> {
         self.store.upsert(document).map_err(Into::into)
+    }
+    pub async fn search_remote(
+        &self,
+        client: &mut RemoteQueryEmbeddingClient,
+        query: &str,
+        limit: usize,
+        filter: &SearchFilter,
+    ) -> Result<Vec<SearchResult>, SearchError> {
+        let embedding = client.embedding_or_none(query).await;
+        self.search_with_filter(query, embedding.as_deref(), limit, filter)
     }
     pub fn search(
         &self,

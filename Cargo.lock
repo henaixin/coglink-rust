@@ -890,9 +890,11 @@ name = "coglink-center"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "coglink-config",
  "coglink-protocol",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -943,7 +945,9 @@ dependencies = [
 name = "coglink-kb-local"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "coglink-kb-tokenizer",
+ "coglink-protocol",
  "coglink-storage-sqlite",
  "reqwest",
  "rusqlite",

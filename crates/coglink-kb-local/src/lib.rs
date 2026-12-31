@@ -1,4 +1,216 @@
-//! Shared coglink-kb-local primitives.
+//! Client-side FTS5, vector and hybrid knowledge search.
 
-/// Marker for the initial workspace skeleton.
+use coglink_kb_tokenizer::tokenize;
+use coglink_storage_sqlite::{SqliteKnowledgeStore, StoredDocument};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
 pub const CRATE_NAME: &str = "coglink-kb-local";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub center_id: String,
+    pub score: f64,
+    pub keyword_score: f64,
+    pub vector_score: f64,
+}
+
+#[derive(Debug)]
+pub enum SearchError {
+    Storage(rusqlite::Error),
+    InvalidWeights,
+}
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(error) => write!(formatter, "knowledge storage error: {error}"),
+            Self::InvalidWeights => {
+                formatter.write_str("search weights must be finite and non-negative")
+            }
+        }
+    }
+}
+impl std::error::Error for SearchError {}
+impl From<rusqlite::Error> for SearchError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+pub struct LocalKnowledgeIndex {
+    store: SqliteKnowledgeStore,
+    keyword_weight: f64,
+    vector_weight: f64,
+}
+
+impl LocalKnowledgeIndex {
+    pub fn open(
+        path: impl AsRef<std::path::Path>,
+        keyword_weight: f64,
+        vector_weight: f64,
+    ) -> Result<Self, SearchError> {
+        if !valid_weight(keyword_weight)
+            || !valid_weight(vector_weight)
+            || keyword_weight + vector_weight <= 0.0
+        {
+            return Err(SearchError::InvalidWeights);
+        }
+        Ok(Self {
+            store: SqliteKnowledgeStore::open(path)?,
+            keyword_weight,
+            vector_weight,
+        })
+    }
+    pub fn open_in_memory(keyword_weight: f64, vector_weight: f64) -> Result<Self, SearchError> {
+        if !valid_weight(keyword_weight)
+            || !valid_weight(vector_weight)
+            || keyword_weight + vector_weight <= 0.0
+        {
+            return Err(SearchError::InvalidWeights);
+        }
+        Ok(Self {
+            store: SqliteKnowledgeStore::open_in_memory()?,
+            keyword_weight,
+            vector_weight,
+        })
+    }
+    pub fn store(&self) -> &SqliteKnowledgeStore {
+        &self.store
+    }
+    pub fn store_mut(&mut self) -> &mut SqliteKnowledgeStore {
+        &mut self.store
+    }
+    pub fn apply(&mut self, document: &StoredDocument) -> Result<(), SearchError> {
+        self.store.upsert(document).map_err(Into::into)
+    }
+    pub fn search(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, SearchError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let keyword_hits = self
+            .store
+            .keyword_search(&tokenize(query), limit.saturating_mul(4))?;
+        let max_keyword = keyword_hits
+            .iter()
+            .map(|hit| hit.rank)
+            .fold(0.0_f64, f64::max);
+        let mut scores = BTreeMap::<String, (f64, f64)>::new();
+        for hit in keyword_hits {
+            scores.insert(
+                hit.center_id,
+                (
+                    if max_keyword > 0.0 {
+                        hit.rank / max_keyword
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                ),
+            );
+        }
+        if let Some(query_embedding) = query_embedding {
+            for (id, embedding) in self.store.vector_candidates()? {
+                let vector_score = cosine_similarity(query_embedding, &embedding);
+                scores.entry(id).or_insert((0.0, 0.0)).1 = vector_score;
+            }
+        }
+        let divisor = self.keyword_weight + self.vector_weight;
+        let mut results = scores
+            .into_iter()
+            .map(|(center_id, (keyword_score, vector_score))| SearchResult {
+                center_id,
+                score: (self.keyword_weight * keyword_score + self.vector_weight * vector_score)
+                    / divisor,
+                keyword_score,
+                vector_score,
+            })
+            .collect::<Vec<_>>();
+        results.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.center_id.cmp(&right.center_id))
+        });
+        results.truncate(limit);
+        Ok(results)
+    }
+}
+
+fn valid_weight(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+pub fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
+    if left.is_empty() || left.len() != right.len() {
+        return 0.0;
+    }
+    let (mut dot, mut left_norm, mut right_norm) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (&a, &b) in left.iter().zip(right) {
+        let (a, b) = (a as f64, b as f64);
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        0.0
+    } else {
+        (dot / (left_norm.sqrt() * right_norm.sqrt())).max(0.0)
+    }
+}
+
+/// A deterministic local fallback used when no remote embedding service is configured.
+pub fn hash_embedding(text: &str, dimensions: usize) -> Vec<f32> {
+    let mut result = vec![0.0; dimensions];
+    if dimensions == 0 {
+        return result;
+    }
+    for token in tokenize(text).split_whitespace() {
+        let hash = token.bytes().fold(0_u64, |value, byte| {
+            value.wrapping_mul(31).wrapping_add(byte as u64)
+        });
+        result[(hash as usize) % dimensions] += 1.0;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn document(id: &str, embedding: Vec<f32>) -> StoredDocument {
+        StoredDocument {
+            center_id: id.into(),
+            title: Some(id.into()),
+            content: id.into(),
+            service: None,
+            error_code: None,
+            version: None,
+            metadata: serde_json::json!({}),
+            title_tokens: tokenize(id),
+            content_tokens: tokenize(id),
+            service_tokens: String::new(),
+            error_code_tokens: String::new(),
+            revision: 1,
+            deleted: false,
+            embedding: Some(embedding),
+        }
+    }
+    #[test]
+    fn hybrid_search_combines_keyword_and_vector_scores() {
+        let mut index = LocalKnowledgeIndex::open_in_memory(0.6, 0.4).unwrap();
+        index.apply(&document("队列", vec![1.0, 0.0])).unwrap();
+        index.apply(&document("网络", vec![0.0, 1.0])).unwrap();
+        let results = index.search("队列", Some(&[0.0, 1.0]), 2).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].center_id, "队列");
+        assert!(results[0].keyword_score > 0.0 && results[0].vector_score < 1.0);
+    }
+    #[test]
+    fn cosine_rejects_dimension_mismatch() {
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), 0.0);
+    }
+}

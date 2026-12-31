@@ -1,4 +1,249 @@
-//! Shared coglink-storage-sqlite primitives.
+//! SQLite persistence for the Client knowledge index.
 
-/// Marker for the initial workspace skeleton.
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
 pub const CRATE_NAME: &str = "coglink-storage-sqlite";
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS knowledge_documents (
+    center_id TEXT PRIMARY KEY, title TEXT, content TEXT NOT NULL, service TEXT,
+    error_code TEXT, version TEXT, metadata TEXT NOT NULL DEFAULT '{}',
+    title_tokens TEXT NOT NULL DEFAULT '', content_tokens TEXT NOT NULL DEFAULT '',
+    service_tokens TEXT NOT NULL DEFAULT '', error_code_tokens TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+    embedding BLOB, embedding_sha256 TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_documents_revision ON knowledge_documents(revision);
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+    center_id UNINDEXED, title, content, service, error_code, tokenize = 'unicode61'
+);
+CREATE TABLE IF NOT EXISTS knowledge_vec (
+    center_id TEXT PRIMARY KEY REFERENCES knowledge_documents(center_id) ON DELETE CASCADE,
+    embedding BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS knowledge_sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL DEFAULT 0,
+    version TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO knowledge_sync_state(id) VALUES (1);
+"#;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredDocument {
+    pub center_id: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub service: Option<String>,
+    pub error_code: Option<String>,
+    pub version: Option<String>,
+    pub metadata: Value,
+    pub title_tokens: String,
+    pub content_tokens: String,
+    pub service_tokens: String,
+    pub error_code_tokens: String,
+    pub revision: i64,
+    pub deleted: bool,
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeywordHit {
+    pub center_id: String,
+    pub rank: f64,
+}
+
+pub struct SqliteKnowledgeStore {
+    connection: Connection,
+}
+
+impl SqliteKnowledgeStore {
+    pub fn open(path: impl AsRef<std::path::Path>) -> rusqlite::Result<Self> {
+        Self::from_connection(Connection::open(path)?)
+    }
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+    pub fn from_connection(connection: Connection) -> rusqlite::Result<Self> {
+        connection.execute_batch(SCHEMA)?;
+        Ok(Self { connection })
+    }
+    pub fn revision(&self) -> rusqlite::Result<i64> {
+        self.connection.query_row(
+            "SELECT revision FROM knowledge_sync_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+    }
+    pub fn version(&self) -> rusqlite::Result<String> {
+        self.connection.query_row(
+            "SELECT version FROM knowledge_sync_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+    }
+    pub fn set_sync_state(&self, revision: i64, version: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE knowledge_sync_state SET revision = ?1, version = ?2 WHERE id = 1",
+            params![revision, version],
+        )?;
+        Ok(())
+    }
+    pub fn upsert(&mut self, document: &StoredDocument) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO knowledge_documents
+             (center_id,title,content,service,error_code,version,metadata,title_tokens,content_tokens,
+              service_tokens,error_code_tokens,revision,deleted,embedding,embedding_sha256)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+             ON CONFLICT(center_id) DO UPDATE SET title=excluded.title, content=excluded.content,
+              service=excluded.service, error_code=excluded.error_code, version=excluded.version,
+              metadata=excluded.metadata, title_tokens=excluded.title_tokens,
+              content_tokens=excluded.content_tokens, service_tokens=excluded.service_tokens,
+              error_code_tokens=excluded.error_code_tokens, revision=excluded.revision,
+              deleted=excluded.deleted, embedding=excluded.embedding,
+              embedding_sha256=excluded.embedding_sha256",
+            params![document.center_id, document.title, document.content, document.service,
+                document.error_code, document.version, document.metadata.to_string(),
+                document.title_tokens, document.content_tokens, document.service_tokens,
+                document.error_code_tokens, document.revision, document.deleted as i32,
+                document.embedding.as_deref().map(encode_f32), embedding_sha256(document.embedding.as_deref())],
+        )?;
+        transaction.execute(
+            "DELETE FROM knowledge_fts WHERE center_id = ?1",
+            params![document.center_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM knowledge_vec WHERE center_id = ?1",
+            params![document.center_id],
+        )?;
+        if !document.deleted {
+            transaction.execute("INSERT INTO knowledge_fts(center_id,title,content,service,error_code) VALUES (?1,?2,?3,?4,?5)",
+                params![document.center_id, document.title_tokens, document.content_tokens, document.service_tokens, document.error_code_tokens])?;
+            if let Some(embedding) = &document.embedding {
+                transaction.execute(
+                    "INSERT INTO knowledge_vec(center_id,embedding) VALUES (?1,?2)",
+                    params![document.center_id, encode_f32(embedding)],
+                )?;
+            }
+        }
+        transaction.commit()
+    }
+    pub fn get(&self, center_id: &str) -> rusqlite::Result<Option<StoredDocument>> {
+        self.connection.query_row("SELECT center_id,title,content,service,error_code,version,metadata,title_tokens,content_tokens,service_tokens,error_code_tokens,revision,deleted,embedding FROM knowledge_documents WHERE center_id = ?1", params![center_id], read_document).optional()
+    }
+    pub fn keyword_search(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<KeywordHit>> {
+        let terms = query
+            .split_whitespace()
+            .map(|term| format!("\"{}\"", term.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare("SELECT center_id, bm25(knowledge_fts) AS rank FROM knowledge_fts JOIN knowledge_documents USING(center_id) WHERE knowledge_fts MATCH ?1 AND deleted = 0 ORDER BY rank LIMIT ?2")?;
+        statement
+            .query_map(params![terms, limit as i64], |row| {
+                Ok(KeywordHit {
+                    center_id: row.get(0)?,
+                    rank: (-row.get::<_, f64>(1)?).max(0.0),
+                })
+            })?
+            .collect()
+    }
+    pub fn vector_candidates(&self) -> rusqlite::Result<Vec<(String, Vec<f32>)>> {
+        let mut statement = self.connection.prepare("SELECT knowledge_vec.center_id, knowledge_vec.embedding FROM knowledge_vec JOIN knowledge_documents USING(center_id) WHERE knowledge_documents.deleted = 0")?;
+        statement
+            .query_map([], |row| {
+                let bytes: Vec<u8> = row.get(1)?;
+                Ok((row.get(0)?, decode_f32(&bytes)))
+            })?
+            .collect()
+    }
+}
+
+fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDocument> {
+    let embedding: Option<Vec<u8>> = row.get(13)?;
+    Ok(StoredDocument {
+        center_id: row.get(0)?,
+        title: row.get(1)?,
+        content: row.get(2)?,
+        service: row.get(3)?,
+        error_code: row.get(4)?,
+        version: row.get(5)?,
+        metadata: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or(Value::Null),
+        title_tokens: row.get(7)?,
+        content_tokens: row.get(8)?,
+        service_tokens: row.get(9)?,
+        error_code_tokens: row.get(10)?,
+        revision: row.get(11)?,
+        deleted: row.get::<_, i32>(12)? != 0,
+        embedding: embedding.map(|bytes| decode_f32(&bytes)),
+    })
+}
+
+pub fn encode_f32(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+pub fn decode_f32(bytes: &[u8]) -> Vec<f32> {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+pub fn embedding_sha256(values: Option<&[f32]>) -> String {
+    let Some(values) = values else {
+        return String::new();
+    };
+    Sha256::digest(encode_f32(values))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn document(id: &str, revision: i64, embedding: Option<Vec<f32>>) -> StoredDocument {
+        StoredDocument {
+            center_id: id.into(),
+            title: Some("错误码".into()),
+            content: "队列满".into(),
+            service: Some("edge".into()),
+            error_code: Some("e_busy".into()),
+            version: None,
+            metadata: serde_json::json!({}),
+            title_tokens: "错 误 码".into(),
+            content_tokens: "队 列 满".into(),
+            service_tokens: "edge".into(),
+            error_code_tokens: "e_busy".into(),
+            revision,
+            deleted: false,
+            embedding,
+        }
+    }
+    #[test]
+    fn persists_fts_and_vector_rows_atomically() {
+        let mut store = SqliteKnowledgeStore::open_in_memory().unwrap();
+        store
+            .upsert(&document("a", 1, Some(vec![1.0, 0.0])))
+            .unwrap();
+        assert_eq!(store.keyword_search("队 列", 10).unwrap()[0].center_id, "a");
+        assert_eq!(store.vector_candidates().unwrap()[0].1, vec![1.0, 0.0]);
+    }
+    #[test]
+    fn tombstone_removes_searchable_rows_but_keeps_revisioned_document() {
+        let mut store = SqliteKnowledgeStore::open_in_memory().unwrap();
+        store.upsert(&document("a", 1, None)).unwrap();
+        let mut deleted = document("a", 2, None);
+        deleted.deleted = true;
+        store.upsert(&deleted).unwrap();
+        assert!(store.keyword_search("队", 10).unwrap().is_empty());
+        assert!(store.get("a").unwrap().unwrap().deleted);
+    }
+}

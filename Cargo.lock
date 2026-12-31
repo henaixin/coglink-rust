@@ -862,14 +862,34 @@ version = "0.1.0"
 [[package]]
 name = "coglink-kb-center"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "coglink-kb-tokenizer",
+ "coglink-storage-pg",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "uuid",
+]
 
 [[package]]
 name = "coglink-kb-local"
 version = "0.1.0"
+dependencies = [
+ "coglink-kb-tokenizer",
+ "coglink-storage-sqlite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "coglink-kb-tokenizer"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "coglink-pack"
@@ -918,6 +938,12 @@ dependencies = [
 [[package]]
 name = "coglink-storage-sqlite"
 version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "coglink-transport"

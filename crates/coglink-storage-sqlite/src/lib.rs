@@ -203,6 +203,17 @@ impl SqliteKnowledgeStore {
         )?;
         Ok(())
     }
+    pub fn reset_for_snapshot(&mut self) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute("DELETE FROM knowledge_fts", [])?;
+        transaction.execute("DELETE FROM knowledge_vec", [])?;
+        transaction.execute("DELETE FROM knowledge_documents", [])?;
+        transaction.execute(
+            "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
+            [],
+        )?;
+        transaction.commit()
+    }
     pub fn embedding_dimension(&self) -> rusqlite::Result<Option<usize>> {
         self.connection
             .query_row(

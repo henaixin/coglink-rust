@@ -279,6 +279,11 @@ impl KnowledgeSyncClient {
         loop {
             let from_revision = index.store.revision()?;
             let delta = self.fetch_delta(from_revision).await?;
+            let current_version = index.store.version()?;
+            if !current_version.is_empty() && delta.version != current_version {
+                self.apply_snapshot(index).await?;
+                continue;
+            }
             validate_delta(&delta, from_revision)?;
             for document in &delta.changes {
                 index.store.upsert(&to_stored_document(document))?;
@@ -294,6 +299,7 @@ impl KnowledgeSyncClient {
 
     async fn apply_snapshot(&self, index: &mut LocalKnowledgeIndex) -> Result<(), SyncError> {
         let snapshot = self.fetch_snapshot().await?;
+        index.store.reset_for_snapshot()?;
         for document in &snapshot.documents {
             index.store.upsert(&to_stored_document(document))?;
         }

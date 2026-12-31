@@ -84,9 +84,19 @@ pub struct ClientKnowledgeConfig {
     pub query_embedding_timeout_ms: u64,
     #[serde(default = "default_embedding_model_revision")]
     pub embedding_model_revision: String,
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    #[serde(default = "default_embedding_dim")]
+    pub embedding_dim: u32,
 }
 fn default_embedding_model_revision() -> String {
     "v1".into()
+}
+fn default_embedding_model() -> String {
+    "coglink-embedding".into()
+}
+fn default_embedding_dim() -> u32 {
+    1536
 }
 impl Default for ClientKnowledgeConfig {
     fn default() -> Self {
@@ -96,6 +106,8 @@ impl Default for ClientKnowledgeConfig {
             vector_weight: 0.4,
             query_embedding_timeout_ms: 5000,
             embedding_model_revision: "v1".into(),
+            embedding_model: "coglink-embedding".into(),
+            embedding_dim: 1536,
         }
     }
 }
@@ -237,6 +249,8 @@ impl ConfigDocument {
                     vector_weight: 0.4,
                     query_embedding_timeout_ms: 5000,
                     embedding_model_revision: "v1".into(),
+                    embedding_model: "coglink-embedding".into(),
+                    embedding_dim: 1536,
                 },
             },
             edge: EdgeConfig {

@@ -897,6 +897,7 @@ dependencies = [
  "coglink-storage-pg",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sqlx",
  "tokio",
 ]
@@ -908,6 +909,7 @@ dependencies = [
  "coglink-config",
  "coglink-kb-local",
  "coglink-protocol",
+ "serde_yaml",
  "tokio",
 ]
 

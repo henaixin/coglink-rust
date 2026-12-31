@@ -5,7 +5,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use coglink_config::{ConfigDocument, RuntimeConfig};
+use coglink_config::{CenterConfig, ConfigDocument, RuntimeConfig};
 use coglink_kb_center::CenterKnowledge;
 use coglink_protocol::{QueryEmbeddingRequest, QueryEmbeddingResponse, ServiceIdentity};
 use coglink_storage_pg::PgStorage;
@@ -75,6 +75,8 @@ struct DeltaQuery {
     from_revision: Option<i64>,
     #[serde(default = "default_delta_limit")]
     limit: i64,
+    #[serde(default)]
+    since_revision: Option<i64>,
 }
 
 fn default_delta_limit() -> i64 {
@@ -94,7 +96,7 @@ async fn delta(
     State(state): State<AppState>,
     Query(query): Query<DeltaQuery>,
 ) -> Result<Json<coglink_kb_center::SyncDelta>, (StatusCode, Json<serde_json::Value>)> {
-    let from_revision = query.from_revision.unwrap_or(0);
+    let from_revision = query.from_revision.or(query.since_revision).unwrap_or(0);
     if from_revision < 0 || query.limit <= 0 || query.limit > 10_000 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -109,6 +111,18 @@ async fn delta(
         .await
         .map(Json)
         .map_err(storage_error)
+}
+
+#[derive(Debug, Deserialize)]
+struct AppliedRequest {
+    #[serde(default)]
+    revision: i64,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+async fn sync_applied(Json(request): Json<AppliedRequest>) -> Json<serde_json::Value> {
+    Json(json!({"accepted": true, "revision": request.revision, "version": request.version}))
 }
 
 async fn sync_status(
@@ -143,6 +157,8 @@ fn router(state: AppState) -> Router {
         .route("/api/v1/kb/query-embedding", post(query_embedding))
         .route("/api/v1/kb/sync/snapshot", get(snapshot).post(snapshot))
         .route("/api/v1/kb/sync/delta", get(delta).post(delta))
+        .route("/api/v1/kb/sync/changes", get(delta))
+        .route("/api/v1/kb/sync/applied", post(sync_applied))
         .route("/api/v1/kb/sync/status", get(sync_status))
         .route("/api/v1/kb/snapshot", get(snapshot).post(snapshot))
         .route("/api/v1/kb/delta", get(delta).post(delta))
@@ -152,20 +168,14 @@ fn router(state: AppState) -> Router {
 #[tokio::main]
 async fn main() {
     let config = RuntimeConfig::default();
-    let document = match std::env::var("COGLINK_CONFIG") {
-        Ok(path) => {
-            ConfigDocument::from_yaml(&std::fs::read_to_string(path).expect("read COGLINK_CONFIG"))
-                .expect("parse COGLINK_CONFIG")
-        }
-        Err(_) => ConfigDocument::default_for(&config.environment),
-    };
+    let (center, site_id) = load_config(&config.environment);
     let settings = EmbeddingSettings {
-        model: document.center.knowledge.embedding_model.clone(),
-        revision: document.center.knowledge.embedding_model_revision.clone(),
-        dimension: document.center.knowledge.embedding_dim as usize,
-        format: document.center.knowledge.vector_format.clone(),
+        model: center.knowledge.embedding_model.clone(),
+        revision: center.knowledge.embedding_model_revision.clone(),
+        dimension: center.knowledge.embedding_dim as usize,
+        format: center.knowledge.vector_format.clone(),
     };
-    let knowledge = match PgStorage::connect(&document.center.database.url, 5).await {
+    let knowledge = match PgStorage::connect(&center.database.url, 5).await {
         Ok(storage) => {
             if let Err(error) = storage.migrate().await {
                 eprintln!("knowledge storage migration unavailable: {error}");
@@ -174,13 +184,13 @@ async fn main() {
                 Some(
                     CenterKnowledge::new_with_embedding_dimension(
                         storage,
-                        document.site.id.clone(),
-                        document.center.knowledge.embedding_dim as usize,
+                        site_id,
+                        center.knowledge.embedding_dim as usize,
                     )
                     .with_embedding_config(
-                        document.center.knowledge.embedding_model.clone(),
-                        document.center.knowledge.embedding_model_revision.clone(),
-                        document.center.knowledge.vector_format.clone(),
+                        center.knowledge.embedding_model.clone(),
+                        center.knowledge.embedding_model_revision.clone(),
+                        center.knowledge.vector_format.clone(),
                     ),
                 )
             }
@@ -192,12 +202,9 @@ async fn main() {
     };
     let identity = ServiceIdentity::new("coglink-center");
     println!("{} ready for {}", identity.name, config.environment);
-    let listener = tokio::net::TcpListener::bind((
-        document.center.server.host.as_str(),
-        document.center.server.port,
-    ))
-    .await
-    .expect("bind Center HTTP listener");
+    let listener = tokio::net::TcpListener::bind((center.server.host.as_str(), center.server.port))
+        .await
+        .expect("bind Center HTTP listener");
     axum::serve(
         listener,
         router(AppState {
@@ -207,4 +214,17 @@ async fn main() {
     )
     .await
     .expect("serve Center HTTP routes");
+}
+
+fn load_config(environment: &str) -> (CenterConfig, String) {
+    let defaults = ConfigDocument::default_for(environment);
+    let Ok(path) = std::env::var("COGLINK_CONFIG") else {
+        return (defaults.center, defaults.site.id);
+    };
+    let yaml = std::fs::read_to_string(path).expect("read COGLINK_CONFIG");
+    if let Ok(document) = ConfigDocument::from_yaml(&yaml) {
+        return (document.center, document.site.id);
+    }
+    let center = serde_yaml::from_str::<CenterConfig>(&yaml).expect("parse center config");
+    (center, environment.to_owned())
 }

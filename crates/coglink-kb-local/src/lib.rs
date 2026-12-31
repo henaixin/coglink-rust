@@ -4,6 +4,7 @@ use coglink_kb_tokenizer::tokenize;
 use coglink_storage_sqlite::{SqliteKnowledgeStore, StoredDocument};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 pub const CRATE_NAME: &str = "coglink-kb-local";
 
@@ -29,6 +30,108 @@ pub struct SearchFilter {
     pub service: Option<String>,
     pub version: Option<String>,
     pub error_code: Option<String>,
+}
+
+#[derive(Default)]
+pub struct QueryEmbeddingCache {
+    entries: BTreeMap<String, (Instant, Vec<f32>)>,
+    ttl: Duration,
+}
+
+#[derive(Serialize)]
+struct QueryEmbeddingRequest<'a> {
+    text: &'a str,
+    embedding_model: &'a str,
+    embedding_dim: usize,
+}
+
+#[derive(Deserialize)]
+struct QueryEmbeddingResponse {
+    embedding: Vec<f32>,
+}
+
+pub struct RemoteQueryEmbeddingClient {
+    http: reqwest::Client,
+    endpoint: String,
+    model: String,
+    dimensions: usize,
+    timeout: Duration,
+    cache: QueryEmbeddingCache,
+}
+
+impl RemoteQueryEmbeddingClient {
+    pub fn new(
+        endpoint: impl Into<String>,
+        model: impl Into<String>,
+        dimensions: usize,
+        ttl: Duration,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            endpoint: endpoint.into(),
+            model: model.into(),
+            dimensions,
+            timeout,
+            cache: QueryEmbeddingCache::new(ttl),
+        }
+    }
+    pub async fn embedding_or_none(&mut self, query: &str) -> Option<Vec<f32>> {
+        if let Some((created, embedding)) = self.cache.entries.get(query)
+            && created.elapsed() < self.cache.ttl
+        {
+            return Some(embedding.clone());
+        }
+        let response = self
+            .http
+            .post(&self.endpoint)
+            .timeout(self.timeout)
+            .json(&QueryEmbeddingRequest {
+                text: query,
+                embedding_model: &self.model,
+                embedding_dim: self.dimensions,
+            })
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json::<QueryEmbeddingResponse>()
+            .await
+            .ok()?;
+        if response.embedding.len() != self.dimensions {
+            return None;
+        }
+        self.cache.entries.insert(
+            query.to_owned(),
+            (Instant::now(), response.embedding.clone()),
+        );
+        Some(response.embedding)
+    }
+}
+
+impl QueryEmbeddingCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            ttl,
+        }
+    }
+    pub fn get_or_insert_with<F>(&mut self, query: &str, create: F) -> Vec<f32>
+    where
+        F: FnOnce() -> Vec<f32>,
+    {
+        let now = Instant::now();
+        if let Some((created, embedding)) = self.entries.get(query)
+            && now.duration_since(*created) < self.ttl
+        {
+            return embedding.clone();
+        }
+        let embedding = create();
+        self.entries
+            .insert(query.to_owned(), (now, embedding.clone()));
+        embedding
+    }
 }
 
 #[derive(Debug)]

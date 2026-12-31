@@ -13,3 +13,4 @@ coglink-storage-sqlite = { path = "../coglink-storage-sqlite" }
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
+reqwest.workspace = true

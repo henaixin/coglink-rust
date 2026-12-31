@@ -6,6 +6,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const CRATE_NAME: &str = "coglink-storage-sqlite";
+const TOKENIZER_VERSION: &str = "fts5-cjk-v1";
+const VECTOR_FORMAT: &str = "f32le";
+const SQLITE_VEC_VERSION: &str = "unavailable";
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS knowledge_documents (
     center_id TEXT PRIMARY KEY, title TEXT, content TEXT NOT NULL, service TEXT,
@@ -64,6 +67,7 @@ pub struct KeywordHit {
 
 pub struct SqliteKnowledgeStore {
     connection: Connection,
+    vector_index_usable: bool,
 }
 
 impl SqliteKnowledgeStore {
@@ -80,11 +84,11 @@ impl SqliteKnowledgeStore {
             [],
         );
         for (key, value) in [
-            ("tokenizer", "fts5-cjk-v1"),
+            ("tokenizer", TOKENIZER_VERSION),
             ("model", ""),
             ("model_revision", ""),
-            ("vector_format", "f32le"),
-            ("sqlite_vec_version", "unavailable"),
+            ("vector_format", VECTOR_FORMAT),
+            ("sqlite_vec_version", SQLITE_VEC_VERSION),
             ("index_schema_version", "knowledge-v2"),
         ] {
             connection.execute(
@@ -92,7 +96,26 @@ impl SqliteKnowledgeStore {
                 params![key, value],
             )?;
         }
-        Ok(Self { connection })
+        let compatible = [
+            ("tokenizer", TOKENIZER_VERSION),
+            ("vector_format", VECTOR_FORMAT),
+            ("sqlite_vec_version", SQLITE_VEC_VERSION),
+        ]
+        .into_iter()
+        .all(|(key, expected)| {
+            connection
+                .query_row(
+                    "SELECT value FROM knowledge_meta WHERE key = ?1",
+                    params![key],
+                    |row| row.get::<_, String>(0),
+                )
+                .map(|value| value == expected)
+                .unwrap_or(false)
+        });
+        Ok(Self {
+            connection,
+            vector_index_usable: compatible,
+        })
     }
     pub fn revision(&self) -> rusqlite::Result<i64> {
         self.connection.query_row(
@@ -208,6 +231,9 @@ impl SqliteKnowledgeStore {
             .collect()
     }
     pub fn vector_candidates(&self) -> rusqlite::Result<Vec<(String, Vec<f32>)>> {
+        if !self.vector_index_usable {
+            return Ok(Vec::new());
+        }
         let mut statement = self.connection.prepare("SELECT knowledge_vec.center_id, knowledge_vec.embedding FROM knowledge_vec JOIN knowledge_documents USING(center_id) WHERE knowledge_documents.deleted = 0 AND knowledge_documents.origin = 'center'")?;
         statement
             .query_map([], |row| {

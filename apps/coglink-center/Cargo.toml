@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axum.workspace = true
 coglink-config = { path = "../../crates/coglink-config" }
 coglink-protocol = { path = "../../crates/coglink-protocol" }
+serde.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

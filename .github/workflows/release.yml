@@ -107,6 +107,12 @@ jobs:
       - name: Build binary component
         if: ${{ matrix.target != 'skill' }}
         run: cargo build --release --target "$RELEASE_TARGET" -p "coglink-$RELEASE_COMPONENT"
+      - name: Stage Windows Plink
+        if: ${{ contains(matrix.target, 'windows') }}
+        shell: bash
+        run: |
+          mkdir -p "target/$RELEASE_TARGET/release"
+          cp third_party/putty/windows-x86_64/plink.exe "target/$RELEASE_TARGET/release/plink.exe"
       - name: Package selected component
         shell: bash
         run: |

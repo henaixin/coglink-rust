@@ -80,3 +80,18 @@ def test_extra_and_missing_skill_files_fail(tmp_path: Path) -> None:
     (source / "client" / "ask" / "SKILL.md").unlink()
     result = run("package-skill", "client-skill", "2.3.0", str(source), str(tmp_path / "missing"))
     assert result.returncode == 1
+
+
+def test_sensitive_json_keys_are_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "skills"
+    shutil.copytree(ROOT / "skills", source)
+    flow = source / "client" / "crip" / "flows" / "camera-add.json"
+    flow.write_text(flow.read_text(encoding="utf-8") + '\n{"admin_token": "SENTINEL_VALUE"}\n', encoding="utf-8")
+    dist = tmp_path / "dist"
+    result = run("package-skill", "client-skill", "2.3.0", str(source), str(dist))
+    assert result.returncode == 0, result.stderr
+    scan = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "verify-no-secrets.py"), str(dist)],
+        check=False,
+    )
+    assert scan.returncode == 1

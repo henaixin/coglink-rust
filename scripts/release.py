@@ -15,6 +15,46 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 COMPONENTS = ("center", "client", "edge", "client-skill", "admin-skill")
+CLIENT_FILES = (
+    "skills/_shared/knowledge-flow.md",
+    "skills/_shared/remote-flow.md",
+    "skills/_shared/routing.md",
+    "skills/_shared/sync-flow.md",
+    "skills/_shared/tool-contract.md",
+    "skills/ask/SKILL.md",
+    "skills/ask/references/errors.md",
+    "skills/ask/references/tools.md",
+    "skills/coglink/SKILL.md",
+    "skills/coglink/references/crip-handoff.md",
+    "skills/coglink/references/errors.md",
+    "skills/coglink/references/flow.md",
+    "skills/crip/SKILL.md",
+    "skills/crip/flows/README.md",
+    "skills/crip/flows/_template.json",
+    "skills/crip/flows/camera-add.json",
+    "skills/crip/flows/camera-job-configure.json",
+    "skills/crip/flows/job-enable.json",
+    "skills/crip/flows/threshold-adjust.json",
+    "skills/crip/references/endpoints.md",
+    "skills/crip/references/fields.md",
+    "skills/crip/references/flows.md",
+    "skills/crip/references/index.md",
+    "skills/crip/references/playbooks.md",
+    "skills/crip/references/scenarios.md",
+    "skills/crip/references/troubleshooting.md",
+    "skills/remote/SKILL.md",
+    "skills/remote/references/actions.md",
+    "skills/remote/references/errors.md",
+    "skills/remote/references/serial.md",
+    "skills/sync-data/SKILL.md",
+    "skills/sync-data/references/errors.md",
+    "skills/sync-data/references/tools.md",
+)
+ADMIN_FILES = (
+    "skills/coglink-admin/SKILL.md",
+    "skills/coglink-admin/reference/api.md",
+    "skills/coglink-admin/scripts/admin.py",
+)
 SEMVER = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -32,7 +72,7 @@ def validate_version(version: str) -> str:
     if not match:
         fail(f"invalid semantic version: {version}", 2)
     prerelease = match.group(4)
-    if prerelease and any(part.startswith("0") and len(part) > 1 for part in prerelease.split(".")):
+    if prerelease and any(part.isdigit() and part.startswith("0") and len(part) > 1 for part in prerelease.split(".")):
         fail(f"numeric prerelease identifiers cannot have leading zeroes: {version}", 2)
     return version
 
@@ -66,11 +106,17 @@ credentials:
 
 
 def files_for(component: str, source: Path) -> list[tuple[Path, str]]:
-    if component == "client-skill":
-        paths = sorted(path for path in source.joinpath("client").rglob("*") if path.is_file())
-        return [(path, path.relative_to(source / "client").as_posix()) for path in paths]
-    paths = sorted(path for path in source.joinpath("admin").rglob("*") if path.is_file())
-    return [(path, path.relative_to(source / "admin").as_posix()) for path in paths]
+    expected = CLIENT_FILES if component == "client-skill" else ADMIN_FILES
+    source_root = source / ("client" if component == "client-skill" else "admin")
+    actual = {path.relative_to(source_root).as_posix() for path in source_root.rglob("*") if path.is_file()}
+    expected_source = {path.removeprefix("skills/") for path in expected}
+    extra = sorted(actual - expected_source)
+    missing = sorted(expected_source - actual)
+    if extra:
+        fail(f"unexpected {component} source files: {', '.join(extra)}")
+    if missing:
+        fail(f"missing {component} source files: {', '.join(missing)}")
+    return [(source_root / path, f"skills/{path}") for path in sorted(expected_source)]
 
 
 def package_skill(component: str, version: str, source: Path, dist: Path) -> Path:
@@ -113,18 +159,12 @@ def package_skill(component: str, version: str, source: Path, dist: Path) -> Pat
             "files": files,
         }
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        checksum_paths = [path for path in sorted(root.rglob("*")) if path.is_file()]
-        sums = "".join(f"{sha256(path)}  {path.relative_to(root).as_posix()}\n" for path in checksum_paths)
-        (root / "SHA256SUMS").write_text(sums, encoding="utf-8")
-        # Regenerate the manifest after adding generated files so its file list is complete.
-        files = []
-        for path in sorted(path for path in root.rglob("*") if path.is_file() and path.name not in {"manifest.json", "SHA256SUMS"}):
-            files.append({"path": path.relative_to(root).as_posix(), "size": path.stat().st_size, "sha256": sha256(path), "mode": f"{path.stat().st_mode & 0o777:04o}"})
-        # Generated metadata is deliberately excluded from manifest.files. This avoids a
-        # self-referential hash and matches the supplied Skill package contract.
-        manifest["files"] = files
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        (root / "SHA256SUMS").write_text("".join(f"{sha256(path)}  {path.relative_to(root).as_posix()}\n" for path in sorted(root.rglob("*")) if path.is_file()), encoding="utf-8")
+        checksum_paths = [root / entry["path"] for entry in files]
+        (root / "SHA256SUMS").write_text(
+            "".join(f"{sha256(path)}  {path.relative_to(root).as_posix()}\n" for path in checksum_paths),
+            encoding="utf-8",
+        )
         dist.mkdir(parents=True, exist_ok=True)
         archive = dist / f"{root_name}.tar.gz"
         with tarfile.open(archive, "w:gz") as output:

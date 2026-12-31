@@ -118,6 +118,14 @@ def test_config_secret_values_support_json_and_inline_comments(tmp_path: Path) -
         "security:\n  session_secret: |\n    SENTINEL_CONFIG\n",
         "admin_token: |\n  SENTINEL_CONFIG\n",
         "db_password: SENTINEL_CONFIG # comment",
+        "session_secret: |2\n    SENTINEL_CONFIG\n",
+        "session_secret: |-2\n    SENTINEL_CONFIG\n",
+        "ca_pem: >2\n    SENTINEL_CONFIG\n",
+        "items:\n  - admin_token: |\n      SENTINEL_CONFIG\n",
+        "security.session_secret: |\n  SENTINEL_CONFIG\n",
+        "{ca_pem: SENTINEL_CONFIG}",
+        "{db_password: SENTINEL_CONFIG}",
+        "{password: SENTINEL_CONFIG}",
     ):
         result = subprocess.run(scanner, check=False, env={**os.environ, "CONFIG": config})
         assert result.returncode == 1

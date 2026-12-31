@@ -368,7 +368,7 @@ impl SqliteKnowledgeStore {
         )?;
         Ok(())
     }
-    fn invalidate_embeddings_and_sync_state(&self) -> rusqlite::Result<()> {
+    fn invalidate_embeddings_and_sync_state(&mut self) -> rusqlite::Result<()> {
         self.connection.execute(
             "UPDATE knowledge_documents SET embedding = NULL, embedding_sha256 = ''",
             [],
@@ -384,6 +384,7 @@ impl SqliteKnowledgeStore {
             "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
             [],
         )?;
+        self.rebuild_vector_index()?;
         Ok(())
     }
     fn vector_table_dimension(&self) -> rusqlite::Result<Option<usize>> {

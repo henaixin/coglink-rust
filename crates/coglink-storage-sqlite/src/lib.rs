@@ -118,6 +118,27 @@ impl SqliteKnowledgeStore {
             "UPDATE knowledge_meta SET value = ?1 WHERE key = 'sqlite_vec_version' AND value = 'unavailable'",
             params![actual_vec_version],
         )?;
+        let tokenizer_compatible = meta_value(&connection, "tokenizer")? == TOKENIZER_VERSION;
+        let model_compatible = meta_value(&connection, "model")? == "coglink-embedding"
+            && meta_value(&connection, "model_revision")? == "v1";
+        let dimension_compatible = connection
+            .query_row(
+                "SELECT value FROM knowledge_meta WHERE key = 'embedding_dim'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map_or(true, |dimension| {
+                connection
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE name = 'knowledge_vec'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map(|sql| sql.contains(&format!("float[{dimension}]")))
+                    .unwrap_or(false)
+            });
         let compatible = [
             ("tokenizer", TOKENIZER_VERSION),
             ("vector_format", VECTOR_FORMAT),
@@ -136,12 +157,17 @@ impl SqliteKnowledgeStore {
                 )
                 .map(|value| value == expected)
                 .unwrap_or(false)
-        });
+        }) && dimension_compatible;
         let mut store = Self {
             connection,
             vector_index_usable: compatible,
         };
-        if !compatible {
+        if !tokenizer_compatible {
+            store.reset_fts_and_sync_state()?;
+        }
+        if !model_compatible {
+            store.invalidate_embeddings_and_sync_state()?;
+        } else if !compatible {
             store.rebuild_vector_index()?;
         }
         Ok(store)
@@ -302,7 +328,7 @@ impl SqliteKnowledgeStore {
         if !self.vector_index_usable {
             return Ok(());
         }
-        if self.vector_table_is_virtual()? {
+        if self.vector_table_is_virtual()? && self.vector_table_dimension()? == Some(dimension) {
             return Ok(());
         }
         self.rebuild_vector_index_with_dimension(dimension)?;
@@ -331,6 +357,45 @@ impl SqliteKnowledgeStore {
         )?;
         self.vector_index_usable = true;
         Ok(())
+    }
+    fn reset_fts_and_sync_state(&self) -> rusqlite::Result<()> {
+        self.connection.execute("DELETE FROM knowledge_fts", [])?;
+        self.connection.execute(
+            "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
+            [],
+        )?;
+        Ok(())
+    }
+    fn invalidate_embeddings_and_sync_state(&self) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE knowledge_documents SET embedding = NULL, embedding_sha256 = ''",
+            [],
+        )?;
+        self.connection.execute("DELETE FROM knowledge_vec", [])?;
+        self.connection.execute(
+            "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
+            [],
+        )?;
+        Ok(())
+    }
+    fn vector_table_dimension(&self) -> rusqlite::Result<Option<usize>> {
+        let sql: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_vec'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(sql.and_then(|value| {
+            value
+                .split("float[")
+                .nth(1)?
+                .split(']')
+                .next()?
+                .parse()
+                .ok()
+        }))
     }
     fn rebuild_vector_index_with_dimension(&mut self, dimension: usize) -> rusqlite::Result<()> {
         self.connection.execute_batch("DROP TABLE knowledge_vec")?;
@@ -378,6 +443,14 @@ fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDocument> {
         origin: row.get(13)?,
         embedding: embedding.map(|bytes| decode_f32(&bytes)),
     })
+}
+
+fn meta_value(connection: &Connection, key: &str) -> rusqlite::Result<String> {
+    connection.query_row(
+        "SELECT value FROM knowledge_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
 }
 
 impl SqliteKnowledgeStore {
@@ -574,6 +647,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tokenizer, TOKENIZER_VERSION);
+        drop(store);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE knowledge_meta SET value = '4' WHERE key = 'embedding_dim'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let mut store = SqliteKnowledgeStore::open(&path).unwrap();
+        assert!(store.vector_candidates().unwrap().is_empty());
+        store
+            .upsert(&document("c", 3, Some(vec![1.0, 0.0, 0.0, 0.0])))
+            .unwrap();
+        assert_eq!(store.vector_candidates().unwrap().len(), 1);
+        assert_eq!(store.vector_candidates().unwrap()[0].0, "c");
         drop(store);
         let _ = std::fs::remove_file(path);
     }

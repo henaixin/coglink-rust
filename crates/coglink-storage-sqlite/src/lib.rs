@@ -4,11 +4,24 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::sync::Once;
 
 pub const CRATE_NAME: &str = "coglink-storage-sqlite";
 const TOKENIZER_VERSION: &str = "fts5-cjk-v1";
 const VECTOR_FORMAT: &str = "f32le";
-const SQLITE_VEC_VERSION: &str = "unavailable";
+const SQLITE_VEC_VERSION: &str = "v0.1.9";
+static SQLITE_VEC_REGISTERED: Once = Once::new();
+
+fn register_sqlite_vec() {
+    SQLITE_VEC_REGISTERED.call_once(|| {
+        #[allow(unsafe_code, clippy::missing_transmute_annotations)]
+        unsafe {
+            rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute(
+                sqlite_vec::sqlite3_vec_init as *const (),
+            )));
+        }
+    });
+}
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS knowledge_documents (
     center_id TEXT PRIMARY KEY, title TEXT, content TEXT NOT NULL, service TEXT,
@@ -72,12 +85,15 @@ pub struct SqliteKnowledgeStore {
 
 impl SqliteKnowledgeStore {
     pub fn open(path: impl AsRef<std::path::Path>) -> rusqlite::Result<Self> {
+        register_sqlite_vec();
         Self::from_connection(Connection::open(path)?)
     }
     pub fn open_in_memory() -> rusqlite::Result<Self> {
+        register_sqlite_vec();
         Self::from_connection(Connection::open_in_memory()?)
     }
     pub fn from_connection(connection: Connection) -> rusqlite::Result<Self> {
+        register_sqlite_vec();
         connection.execute_batch(SCHEMA)?;
         let _ = connection.execute(
             "ALTER TABLE knowledge_documents ADD COLUMN origin TEXT NOT NULL DEFAULT 'center'",
@@ -96,6 +112,12 @@ impl SqliteKnowledgeStore {
                 params![key, value],
             )?;
         }
+        let actual_vec_version: String =
+            connection.query_row("SELECT vec_version()", [], |row| row.get(0))?;
+        connection.execute(
+            "UPDATE knowledge_meta SET value = ?1 WHERE key = 'sqlite_vec_version' AND value = 'unavailable'",
+            params![actual_vec_version],
+        )?;
         let compatible = [
             ("tokenizer", TOKENIZER_VERSION),
             ("vector_format", VECTOR_FORMAT),
@@ -165,6 +187,10 @@ impl SqliteKnowledgeStore {
             return Ok(());
         }
         self.validate_embedding(document.embedding.as_deref())?;
+        if let Some(embedding) = document.embedding.as_deref() {
+            self.ensure_vector_table(embedding.len())?;
+        }
+        let virtual_table = self.vector_table_is_virtual()?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO knowledge_documents
@@ -195,11 +221,21 @@ impl SqliteKnowledgeStore {
         if !document.deleted {
             transaction.execute("INSERT INTO knowledge_fts(center_id,title,content,service,error_code) VALUES (?1,?2,?3,?4,?5)",
                 params![document.center_id, document.title_tokens, document.content_tokens, document.service_tokens, document.error_code_tokens])?;
-            if let Some(embedding) = &document.embedding {
-                transaction.execute(
-                    "INSERT INTO knowledge_vec(center_id,embedding) VALUES (?1,?2)",
-                    params![document.center_id, encode_f32(embedding)],
-                )?;
+            if self.vector_index_usable
+                && let Some(embedding) = &document.embedding
+            {
+                let encoded_embedding = encode_f32(embedding);
+                if virtual_table {
+                    transaction.execute(
+                        "INSERT INTO knowledge_vec(embedding,center_id) VALUES (?1,?2)",
+                        params![&encoded_embedding, &document.center_id],
+                    )?;
+                } else {
+                    transaction.execute(
+                        "INSERT INTO knowledge_vec(center_id,embedding) VALUES (?1,?2)",
+                        params![&document.center_id, &encoded_embedding],
+                    )?;
+                }
             }
         }
         transaction.execute(
@@ -241,6 +277,28 @@ impl SqliteKnowledgeStore {
                 Ok((row.get(0)?, decode_f32(&bytes)))
             })?
             .collect()
+    }
+
+    fn vector_table_is_virtual(&self) -> rusqlite::Result<bool> {
+        let sql: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_vec'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(sql.is_some_and(|value| value.contains("VIRTUAL TABLE")))
+    }
+    fn ensure_vector_table(&mut self, dimension: usize) -> rusqlite::Result<()> {
+        if !self.vector_index_usable || self.vector_table_is_virtual()? {
+            return Ok(());
+        }
+        self.connection.execute_batch("DROP TABLE knowledge_vec")?;
+        self.connection.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE knowledge_vec USING vec0(embedding float[{dimension}], +center_id text)"
+        ))?;
+        Ok(())
     }
 }
 
@@ -352,6 +410,15 @@ mod tests {
             .unwrap();
         assert_eq!(store.keyword_search("队 列", 10).unwrap()[0].center_id, "a");
         assert_eq!(store.vector_candidates().unwrap()[0].1, vec![1.0, 0.0]);
+        let table_sql: String = store
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'knowledge_vec'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(table_sql.contains("VIRTUAL TABLE") && table_sql.contains("vec0"));
     }
     #[test]
     fn tombstone_removes_searchable_rows_but_keeps_revisioned_document() {
@@ -397,5 +464,23 @@ mod tests {
         assert!(store.set_sync_state(3, "v1").is_err());
         store.set_sync_state(2, "v1").unwrap();
         assert_eq!(store.revision().unwrap(), 2);
+    }
+
+    #[test]
+    fn sqlite_vec_extension_supports_virtual_table() {
+        register_sqlite_vec();
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute(
+                "CREATE VIRTUAL TABLE test_vec USING vec0(embedding float[2])",
+                [],
+            )
+            .unwrap();
+        assert!(
+            connection
+                .query_row("SELECT vec_version()", [], |row| row.get::<_, String>(0))
+                .unwrap()
+                .starts_with('v')
+        );
     }
 }

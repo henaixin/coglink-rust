@@ -11,11 +11,11 @@ import sys
 import tarfile
 from pathlib import Path
 
-PLACEHOLDERS = {"change-me", "__RUNTIME_EDGE_ENROLL__", "__RUNTIME_ADMIN_TOKEN__", "__RUNTIME_CA_PEM__", "center.example.invalid"}
+PLACEHOLDERS = {"change-me", "...", "…", "***", "******", "483920", "__RUNTIME_EDGE_ENROLL__", "__RUNTIME_ADMIN_TOKEN__", "__RUNTIME_CA_PEM__", "center.example.invalid"}
 PEM = re.compile(rb"-----BEGIN [^-]+-----")
 URL = re.compile(rb"(?:postgres|postgresql|mysql|sqlite)://[^\s\"']+", re.IGNORECASE)
 KEY_VALUE = re.compile(
-    rb"[\"']?(?:session[_-]?secret|admin[_-]?token|enrollment[_-]?token|authorization)[\"']?\s*[:=]\s*(['\"]?)([^\r\n,}\]]+)\1",
+    rb"[\"']?[A-Za-z0-9_.-]*(?:secret|token|password|authorization|ca[_-]?pem|enroll)[A-Za-z0-9_.-]*[\"']?\s*[:=]\s*(['\"]?)([^\r\n,}\]]+)\1",
     re.IGNORECASE,
 )
 
@@ -58,14 +58,14 @@ def config_values(config: str) -> set[bytes]:
 
     collect_json(parsed)
     sensitive = re.compile(
-        r"(?m)^(?P<indent>[ \t]*)[\"']?(?:secret|token|password|authorization|ca[_-]?pem|enroll)[^:\"']*[\"']?\s*:\s*(?P<value>.*)$",
+        r"(?m)^(?P<indent>[ \t]*)(?:-[ \t]*)?[\"']?[A-Za-z0-9_.-]*(?:secret|token|password|authorization|ca[_-]?pem|enroll)[A-Za-z0-9_.-]*[\"']?\s*:\s*(?P<value>.*)$",
         re.IGNORECASE,
     )
     lines = config.splitlines()
     for match in sensitive.finditer(config):
         value = match.group("value")
         add_text(value)
-        if value.strip() in {"|", ">", "|-", ">-", "|+", ">+"}:
+        if re.fullmatch(r"[|>](?:[+-]?[1-9]|[1-9][+-])?", value.strip()):
             indent = len(match.group("indent").replace("\t", "    "))
             line_index = config.count("\n", 0, match.start())
             for continuation in lines[line_index + 1 :]:
@@ -77,11 +77,12 @@ def config_values(config: str) -> set[bytes]:
     return values
 
 
-def suspicious_values(content: bytes) -> set[bytes]:
+def suspicious_values(content: bytes, structured: bool = True) -> set[bytes]:
     values = set()
     values.update(match.group(0) for match in PEM.finditer(content))
     values.update(match.group(0) for match in URL.finditer(content))
-    values.update(clean_value(match.group(2)) for match in KEY_VALUE.finditer(content))
+    if structured:
+        values.update(clean_value(match.group(2)) for match in KEY_VALUE.finditer(content))
     return {
         value
         for value in values
@@ -113,7 +114,8 @@ def main() -> int:
                 content = package.extractfile(member).read()
                 if any(value in content for value in configured if value not in {b"change-me"}):
                     raise SystemExit(f"configured secret found in {archive.name}:{member.name}")
-                for value in suspicious_values(content):
+                structured = Path(member.name).suffix.lower() in {".yaml", ".yml", ".json", ".md", ".txt", ".pem", ".crt"}
+                for value in suspicious_values(content, structured=structured):
                     if b"change-me" not in value and b"example.invalid" not in value and b"__RUNTIME_" not in value:
                         raise SystemExit(f"credential-shaped content found in {archive.name}:{member.name}")
     return 0

@@ -82,6 +82,11 @@ pub struct ClientKnowledgeConfig {
     pub keyword_weight: f64,
     pub vector_weight: f64,
     pub query_embedding_timeout_ms: u64,
+    #[serde(default = "default_embedding_model_revision")]
+    pub embedding_model_revision: String,
+}
+fn default_embedding_model_revision() -> String {
+    "v1".into()
 }
 impl Default for ClientKnowledgeConfig {
     fn default() -> Self {
@@ -90,6 +95,7 @@ impl Default for ClientKnowledgeConfig {
             keyword_weight: 0.6,
             vector_weight: 0.4,
             query_embedding_timeout_ms: 5000,
+            embedding_model_revision: "v1".into(),
         }
     }
 }
@@ -230,6 +236,7 @@ impl ConfigDocument {
                     keyword_weight: 0.6,
                     vector_weight: 0.4,
                     query_embedding_timeout_ms: 5000,
+                    embedding_model_revision: "v1".into(),
                 },
             },
             edge: EdgeConfig {

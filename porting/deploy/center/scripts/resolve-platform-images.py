@@ -10,7 +10,7 @@ import argparse
 import json
 import re
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
 def fetch_json(url: str) -> object:
@@ -25,7 +25,7 @@ def fetch_json(url: str) -> object:
 def resolve() -> dict[str, str]:
     caddy = fetch_json("https://api.github.com/repos/caddyserver/caddy/releases/latest")
     if not isinstance(caddy, dict) or not isinstance(caddy.get("tag_name"), str):
-        raise RuntimeError("official Caddy release response has no tag_name")
+        raise TypeError("official Caddy release response has no tag_name")
     caddy_version = caddy["tag_name"].removeprefix("v")
     if not re.fullmatch(r"\d+\.\d+\.\d+", caddy_version):
         raise RuntimeError(f"unexpected Caddy version {caddy_version!r}")
@@ -35,7 +35,7 @@ def resolve() -> dict[str, str]:
         "?page_size=100&ordering=last_updated"
     )
     if not isinstance(postgres, dict) or not isinstance(postgres.get("results"), list):
-        raise RuntimeError("official PostgreSQL image response has no results")
+        raise TypeError("official PostgreSQL image response has no results")
     postgres_versions = []
     for item in postgres["results"]:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
@@ -54,7 +54,7 @@ def resolve() -> dict[str, str]:
         "postgres_major": str(postgres_major),
         "postgres_version": postgres_version,
         "postgres_image": f"postgres:{postgres_version}-alpine",
-        "resolved_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "resolved_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
     }
 
 

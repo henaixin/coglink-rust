@@ -1,28 +1,41 @@
-name: Release
+name: Component Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'center-v*'
+      - 'client-v*'
+      - 'edge-v*'
+      - 'client-skill-v*'
+      - 'admin-skill-v*'
   workflow_dispatch:
     inputs:
+      component:
+        description: Component to package
+        required: true
+        type: choice
+        options: [center, client, edge, client-skill, admin-skill]
       version:
-        description: Semantic release version without the leading v
+        description: SemVer without the leading v
         required: true
         type: string
       site:
-        description: GitHub Environment containing CONFIG, EDGE_ENROLL, and CA_CRT
+        description: GitHub Environment containing release metadata and scan values
         required: true
+        default: site
         type: environment
+      dry_run:
+        description: Validate without creating a GitHub Release
+        required: true
+        default: true
+        type: boolean
 
 permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
+  contents: read
 
 jobs:
   package:
-    name: Package ${{ matrix.component }} / ${{ matrix.target }}
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref_name, format('{0}-v', matrix.component))) || (github.event_name == 'workflow_dispatch' && inputs.component == matrix.component) }}
     runs-on: ${{ matrix.os }}
     environment: ${{ inputs.site || 'site' }}
     strategy:
@@ -56,71 +69,93 @@ jobs:
           - component: edge
             target: aarch64-apple-darwin
             os: macos-14
+          - component: client-skill
+            target: skill
+            os: ubuntu-latest
+          - component: admin-skill
+            target: skill
+            os: ubuntu-latest
+    env:
+      RELEASE_COMPONENT: ${{ inputs.component || matrix.component }}
+      RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_SITE: ${{ inputs.site || 'site' }}
+      CONFIG: ${{ secrets.CONFIG }}
+      EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+      CA_CRT: ${{ secrets.CA_CRT }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ matrix.target != 'skill' }}
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
       - name: Install Linux arm64 linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: ${{ matrix.target == 'aarch64-unknown-linux-gnu' }}
         run: sudo apt-get update && sudo apt-get install --yes gcc-aarch64-linux-gnu
       - name: Configure Linux arm64 linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: ${{ matrix.target == 'aarch64-unknown-linux-gnu' }}
         run: echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
-      - name: Build release binaries
-        run: cargo build --workspace --release --target "${{ matrix.target }}"
-      - name: Render and package release
-        env:
-          CONFIG: ${{ secrets.CONFIG }}
-          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
-          CA_CRT: ${{ secrets.CA_CRT }}
-          REQUIRE_CONFIG: 1
-          GPUI_REVISION: ${{ github.sha }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          version="${{ inputs.version || github.ref_name }}"
-          version="${version#v}"
-          mkdir -p dist
-          scripts/package-release.sh "$version" "${{ matrix.target }}" "${{ inputs.site || 'site' }}" dist "${{ matrix.component }}"
+      - name: Resolve version
+        if: ${{ matrix.target != 'skill' || matrix.component == 'client-skill' || matrix.component == 'admin-skill' }}
         shell: bash
-      - name: Assert release contains no secrets
-        env:
-          CONFIG: ${{ secrets.CONFIG }}
-          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
-          CA_CRT: ${{ secrets.CA_CRT }}
-        run: python3 scripts/verify-no-secrets.py dist
+        run: |
+          tag="$RELEASE_COMPONENT-v$RELEASE_VERSION"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then tag="$GITHUB_REF_NAME"; fi
+          result=$(python3 scripts/release.py parse-tag "$tag")
+          echo "RELEASE_COMPONENT=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["component"])' <<<"$result")" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' <<<"$result")" >> "$GITHUB_ENV"
+      - name: Build binary component
+        if: ${{ matrix.target != 'skill' }}
+        shell: bash
+        run: cargo build --release --target "$RELEASE_TARGET" -p "coglink-$RELEASE_COMPONENT"
+      - name: Stage Windows Plink
+        if: ${{ contains(matrix.target, 'windows') }}
+        shell: bash
+        run: |
+          mkdir -p "target/$RELEASE_TARGET/release"
+          cp third_party/putty/windows-x86_64/plink.exe "target/$RELEASE_TARGET/release/plink.exe"
+      - name: Package selected component
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [[ "$RELEASE_TARGET" == skill ]]; then
+            python3 scripts/release.py package-skill "$RELEASE_COMPONENT" "$RELEASE_VERSION" skills dist
+          else
+            scripts/package-release.sh "$RELEASE_VERSION" "$RELEASE_TARGET" "$RELEASE_SITE" dist "$RELEASE_COMPONENT"
+          fi
+      - name: Validate package and sensitive values
+        shell: bash
+        run: |
+          python3 scripts/verify-no-secrets.py dist
+          python3 scripts/verify-release.py dist --component "$RELEASE_COMPONENT" --version "$RELEASE_VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.component }}-${{ matrix.target }}
-          path: dist/*.tar.gz
-          if-no-files-found: error
+          path: dist
 
   publish:
+    if: ${{ (github.event_name == 'push' || inputs.dry_run == false) && needs.package.result == 'success' }}
     needs: package
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: dist
           pattern: release-*
+          path: dist
           merge-multiple: true
-      - name: Validate release archives
+      - name: Validate all component archives
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || format('{0}-v{1}', inputs.component, inputs.version) }}
         run: |
-          test "$(find dist -name '*.tar.gz' -type f | wc -l)" -eq 9
           find dist -name '*.tar.gz' -type f -printf '%f\n' | sort | while read -r name; do
             (cd dist && sha256sum "$name")
           done > dist/SHA-256SUMS
-          (cd dist && sha256sum -c SHA-256SUMS)
-          python3 scripts/verify-release.py dist
-      - name: Publish GitHub release assets
+          python3 scripts/verify-release.py dist --tag "$RELEASE_TAG"
+      - name: Publish validated component release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [[ -n "$INPUT_VERSION" ]]; then
-            TAG_NAME="v$INPUT_VERSION"
-          fi
-          gh release create "$TAG_NAME" dist/*.tar.gz dist/SHA-256SUMS --target "$GITHUB_SHA" --generate-notes
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || format('{0}-v{1}', inputs.component, inputs.version) }}
+        run: gh release create "$RELEASE_TAG" dist/*.tar.gz dist/SHA-256SUMS --generate-notes

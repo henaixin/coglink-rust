@@ -35,7 +35,7 @@ def config_values(config: str) -> set[bytes]:
 
     def add_text(value: str) -> None:
         value = re.split(r"\s+#", value, maxsplit=1)[0].strip().strip("{},")
-        if not value or value in PLACEHOLDERS or value in {"|", ">"}:
+        if not value or value in PLACEHOLDERS or re.fullmatch(r"[|>](?:[+-]?[1-9]|[1-9][+-]|[+-])?", value):
             return
         if value[:1] in {"'", '"'}:
             try:

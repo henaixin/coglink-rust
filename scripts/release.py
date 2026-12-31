@@ -72,7 +72,7 @@ def validate_version(version: str) -> str:
     if not match:
         fail(f"invalid semantic version: {version}", 2)
     prerelease = match.group(4)
-    if prerelease and any(part.isdigit() and part.startswith("0") and len(part) > 1 for part in prerelease.split(".")):
+    if prerelease and any(part.isdecimal() and part.startswith("0") and len(part) > 1 for part in prerelease.split(".")):
         fail(f"numeric prerelease identifiers cannot have leading zeroes: {version}", 2)
     return version
 
@@ -158,7 +158,6 @@ def package_skill(component: str, version: str, source: Path, dist: Path) -> Pat
             "secrets": {"embedded": False, "rotation": "edit-yaml" if component == "admin-skill" else "runtime"},
             "files": files,
         }
-        (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         checksum_paths = [root / entry["path"] for entry in files]
         (root / "SHA256SUMS").write_text(

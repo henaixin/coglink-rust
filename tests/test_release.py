@@ -39,6 +39,12 @@ def test_invalid_tag_and_semver_are_rejected() -> None:
     assert run("parse-tag", "client-v2.03.0").returncode == 2
 
 
+def test_semver_allows_alphanumeric_prerelease_starting_with_zero() -> None:
+    result = run("parse-tag", "center-v1.2.3-0a")
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["version"] == "1.2.3-0a"
+
+
 def test_skill_package_has_only_manifest_files(tmp_path: Path) -> None:
     dist = tmp_path / "dist"
     result = run("package-skill", "admin-skill", "2.3.2", "skills", str(dist))

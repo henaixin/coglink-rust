@@ -109,15 +109,12 @@ def test_config_secret_values_support_json_and_inline_comments(tmp_path: Path) -
     subprocess.run(["tar", "-czf", str(archive), "-C", str(tmp_path), "root"], check=True)
     sums.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  release.tar.gz\n", encoding="utf-8")
     scanner = [sys.executable, str(ROOT / "scripts" / "verify-no-secrets.py"), str(tmp_path)]
-    json_result = subprocess.run(
-        scanner,
-        check=False,
-        env={**os.environ, "CONFIG": '{"security":{"session_secret":"SENTINEL_CONFIG"}}'},
-    )
-    assert json_result.returncode == 1
-    inline_result = subprocess.run(
-        scanner,
-        check=False,
-        env={**os.environ, "CONFIG": "session_secret: SENTINEL_CONFIG # comment"},
-    )
-    assert inline_result.returncode == 1
+    for config in (
+        '{"security":{"session_secret":"SENTINEL_CONFIG"}}',
+        "session_secret: SENTINEL_CONFIG # comment",
+        "security:\n  ca_pem: |\n    SENTINEL_CONFIG\n",
+        "{session_secret: SENTINEL_CONFIG}",
+        'session_secret: "x \\"SENTINEL_CONFIG\\""',
+    ):
+        result = subprocess.run(scanner, check=False, env={**os.environ, "CONFIG": config})
+        assert result.returncode == 1

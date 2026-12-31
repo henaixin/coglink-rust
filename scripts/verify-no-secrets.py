@@ -15,8 +15,13 @@ PLACEHOLDERS = {"change-me", "...", "…", "***", "******", "483920", "__RUNTIME
 PEM = re.compile(rb"-----BEGIN [^-]+-----")
 URL = re.compile(rb"(?:postgres|postgresql|mysql|sqlite)://[^\s\"']+", re.IGNORECASE)
 SENSITIVE_KEY_TEXT = r"(?:[A-Za-z0-9_-]+\.)?(?:session[_-]?secret|admin[_-]?token|enrollment[_-]?token|authorization|ca[_-]?pem|(?:db[_-]?)?password|edge[_-]?enroll|token)"
+ASSIGNMENT_KEY_TEXT = r"(?:[A-Za-z0-9_-]+\.)?(?:session[_-]?secret|admin[_-]?token|enrollment[_-]?token|authorization|ca[_-]?pem|(?:db[_-]?)?password|edge[_-]?enroll)"
 KEY_VALUE = re.compile(
     rb"(?:^|[\s{,])[\"']?" + SENSITIVE_KEY_TEXT.encode() + rb"[\"']?\s*:\s*(['\"]?)([^\r\n,}\]]+)\1",
+    re.IGNORECASE,
+)
+ASSIGNMENT = re.compile(
+    rb"(?:^|[\s;])(?:export\s+)?[\"']?" + ASSIGNMENT_KEY_TEXT.encode() + rb"[\"']?\s*=\s*(['\"]?)([^\r\n;]+)\1",
     re.IGNORECASE,
 )
 
@@ -59,14 +64,14 @@ def config_values(config: str) -> set[bytes]:
 
     collect_json(parsed)
     sensitive = re.compile(
-        rf"(?m)^(?P<indent>[ \t]*)(?:-[ \t]*)?[\"']?{SENSITIVE_KEY_TEXT}[\"']?\s*:\s*(?P<value>.*)$",
+        rf"(?m)^(?P<indent>[ \t]*)(?:(?:-[ \t]*)|(?:&[^\s]+|!![^\s]+)[ \t]+)*[\"']?{SENSITIVE_KEY_TEXT}[\"']?\s*:\s*(?P<value>.*)$",
         re.IGNORECASE,
     )
     lines = config.splitlines()
     for match in sensitive.finditer(config):
         value = match.group("value")
         add_text(value)
-        if re.search(r"[|>](?:[+-]?[1-9]|[1-9][+-])?(?:\s+#.*)?$", value.strip()):
+        if re.search(r"[|>](?:[+-]?[1-9]|[1-9][+-]|[+-])?(?:\s+#.*)?$", value.strip()):
             indent = len(match.group("indent").replace("\t", "    "))
             line_index = config.count("\n", 0, match.start())
             for continuation in lines[line_index + 1 :]:
@@ -74,12 +79,12 @@ def config_values(config: str) -> set[bytes]:
                     break
                 add_text(continuation.strip())
     explicit = re.compile(
-        rf"(?m)^(?P<indent>[ \t]*)\?[ \t]*[\"']?(?P<key>{SENSITIVE_KEY_TEXT})[\"']?[ \t]*\n(?P=indent):[ \t]*(?P<value>.*)$",
+        rf"(?m)^(?P<indent>[ \t]*)\?[ \t]*[\"']?(?P<key>{SENSITIVE_KEY_TEXT})[\"']?[ \t]*(?:#.*)?\n(?P=indent):[ \t]*(?P<value>.*)$",
         re.IGNORECASE,
     )
     for match in explicit.finditer(config):
         add_text(match.group("value"))
-        if re.search(r"[|>](?:[+-]?[1-9]|[1-9][+-])?(?:\s+#.*)?$", match.group("value").strip()):
+        if re.search(r"[|>](?:[+-]?[1-9]|[1-9][+-]|[+-])?(?:\s+#.*)?$", match.group("value").strip()):
             indent = len(match.group("indent").replace("\t", "    "))
             line_index = config.count("\n", 0, match.start()) + 1
             for continuation in lines[line_index + 1 :]:
@@ -87,6 +92,8 @@ def config_values(config: str) -> set[bytes]:
                     break
                 add_text(continuation.strip())
     for match in KEY_VALUE.finditer(config.encode()):
+        add_text(match.group(2).decode(errors="ignore"))
+    for match in ASSIGNMENT.finditer(config.encode()):
         add_text(match.group(2).decode(errors="ignore"))
     return values
 
@@ -97,6 +104,7 @@ def suspicious_values(content: bytes, structured: bool = True) -> set[bytes]:
     values.update(match.group(0) for match in URL.finditer(content))
     if structured:
         values.update(clean_value(match.group(2)) for match in KEY_VALUE.finditer(content))
+        values.update(clean_value(match.group(2)) for match in ASSIGNMENT.finditer(content))
     return {
         value
         for value in values
@@ -105,6 +113,8 @@ def suspicious_values(content: bytes, structured: bool = True) -> set[bytes]:
         and b"`" not in value
         and b"{" not in value
         and b"}" not in value
+        and b"[" not in value
+        and b"]" not in value
         and not any(placeholder.encode() in value for placeholder in PLACEHOLDERS)
     }
 

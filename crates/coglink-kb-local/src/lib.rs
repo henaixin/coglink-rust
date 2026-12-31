@@ -10,9 +10,24 @@ pub const CRATE_NAME: &str = "coglink-kb-local";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub center_id: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub service: Option<String>,
+    pub error_code: Option<String>,
+    pub version: Option<String>,
+    pub origin: String,
     pub score: f64,
     pub keyword_score: f64,
     pub vector_score: f64,
+    pub vector_distance: Option<f64>,
+    pub final_score: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchFilter {
+    pub service: Option<String>,
+    pub version: Option<String>,
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug)]
@@ -89,6 +104,15 @@ impl LocalKnowledgeIndex {
         query_embedding: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<SearchResult>, SearchError> {
+        self.search_with_filter(query, query_embedding, limit, &SearchFilter::default())
+    }
+    pub fn search_with_filter(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+        filter: &SearchFilter,
+    ) -> Result<Vec<SearchResult>, SearchError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -101,6 +125,12 @@ impl LocalKnowledgeIndex {
             .fold(0.0_f64, f64::max);
         let mut scores = BTreeMap::<String, (f64, f64)>::new();
         for hit in keyword_hits {
+            let Some(document) = self.store.get(&hit.center_id)? else {
+                continue;
+            };
+            if !matches_filter(&document, filter) {
+                continue;
+            }
             scores.insert(
                 hit.center_id,
                 (
@@ -115,6 +145,12 @@ impl LocalKnowledgeIndex {
         }
         if let Some(query_embedding) = query_embedding {
             for (id, embedding) in self.store.vector_candidates()? {
+                let Some(document) = self.store.get(&id)? else {
+                    continue;
+                };
+                if !matches_filter(&document, filter) {
+                    continue;
+                }
                 let vector_score = cosine_similarity(query_embedding, &embedding);
                 scores.entry(id).or_insert((0.0, 0.0)).1 = vector_score;
             }
@@ -122,23 +158,55 @@ impl LocalKnowledgeIndex {
         let divisor = self.keyword_weight + self.vector_weight;
         let mut results = scores
             .into_iter()
-            .map(|(center_id, (keyword_score, vector_score))| SearchResult {
-                center_id,
-                score: (self.keyword_weight * keyword_score + self.vector_weight * vector_score)
-                    / divisor,
-                keyword_score,
-                vector_score,
+            .filter_map(|(center_id, (keyword_score, vector_score))| {
+                let document = self.store.get(&center_id).ok()??;
+                let final_score = (self.keyword_weight * keyword_score
+                    + self.vector_weight * vector_score)
+                    / divisor;
+                Some(SearchResult {
+                    center_id,
+                    title: document.title,
+                    content: document.content,
+                    service: document.service,
+                    error_code: document.error_code,
+                    version: document.version,
+                    origin: document.origin,
+                    score: final_score,
+                    keyword_score,
+                    vector_score,
+                    vector_distance: if vector_score > 0.0 {
+                        Some(1.0 - vector_score)
+                    } else {
+                        None
+                    },
+                    final_score,
+                })
             })
             .collect::<Vec<_>>();
         results.sort_by(|left, right| {
             right
-                .score
-                .total_cmp(&left.score)
+                .final_score
+                .total_cmp(&left.final_score)
                 .then_with(|| left.center_id.cmp(&right.center_id))
         });
         results.truncate(limit);
         Ok(results)
     }
+}
+
+fn matches_filter(document: &StoredDocument, filter: &SearchFilter) -> bool {
+    filter
+        .service
+        .as_deref()
+        .is_none_or(|value| document.service.as_deref() == Some(value))
+        && filter
+            .version
+            .as_deref()
+            .is_none_or(|value| document.version.as_deref() == Some(value))
+        && filter
+            .error_code
+            .as_deref()
+            .is_none_or(|value| document.error_code.as_deref() == Some(value))
 }
 
 fn valid_weight(value: f64) -> bool {
@@ -196,6 +264,7 @@ mod tests {
             error_code_tokens: String::new(),
             revision: 1,
             deleted: false,
+            origin: "center".into(),
             embedding: Some(embedding),
         }
     }

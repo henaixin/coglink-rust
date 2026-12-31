@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS knowledge_documents (
     title_tokens TEXT NOT NULL DEFAULT '', content_tokens TEXT NOT NULL DEFAULT '',
     service_tokens TEXT NOT NULL DEFAULT '', error_code_tokens TEXT NOT NULL DEFAULT '',
     revision INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+    origin TEXT NOT NULL DEFAULT 'center',
     embedding BLOB, embedding_sha256 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_documents_revision ON knowledge_documents(revision);
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS knowledge_vec (
     center_id TEXT PRIMARY KEY REFERENCES knowledge_documents(center_id) ON DELETE CASCADE,
     embedding BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS knowledge_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS knowledge_sync_state (
     id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL DEFAULT 0,
     version TEXT NOT NULL DEFAULT ''
@@ -45,7 +47,13 @@ pub struct StoredDocument {
     pub error_code_tokens: String,
     pub revision: i64,
     pub deleted: bool,
+    #[serde(default = "default_origin")]
+    pub origin: String,
     pub embedding: Option<Vec<f32>>,
+}
+
+fn default_origin() -> String {
+    "center".into()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +75,23 @@ impl SqliteKnowledgeStore {
     }
     pub fn from_connection(connection: Connection) -> rusqlite::Result<Self> {
         connection.execute_batch(SCHEMA)?;
+        let _ = connection.execute(
+            "ALTER TABLE knowledge_documents ADD COLUMN origin TEXT NOT NULL DEFAULT 'center'",
+            [],
+        );
+        for (key, value) in [
+            ("tokenizer", "fts5-cjk-v1"),
+            ("model", ""),
+            ("model_revision", ""),
+            ("vector_format", "f32le"),
+            ("sqlite_vec_version", "unavailable"),
+            ("index_schema_version", "knowledge-v2"),
+        ] {
+            connection.execute(
+                "INSERT OR IGNORE INTO knowledge_meta(key,value) VALUES (?1,?2)",
+                params![key, value],
+            )?;
+        }
         Ok(Self { connection })
     }
     pub fn revision(&self) -> rusqlite::Result<i64> {
@@ -85,30 +110,36 @@ impl SqliteKnowledgeStore {
     }
     pub fn set_sync_state(&self, revision: i64, version: &str) -> rusqlite::Result<()> {
         self.connection.execute(
-            "UPDATE knowledge_sync_state SET revision = ?1, version = ?2 WHERE id = 1",
+            "UPDATE knowledge_sync_state SET revision = ?1, version = ?2 WHERE id = 1 AND revision <= ?1",
             params![revision, version],
         )?;
         Ok(())
     }
     pub fn upsert(&mut self, document: &StoredDocument) -> rusqlite::Result<()> {
+        if let Some(current) = self.get(&document.center_id)?
+            && document.revision <= current.revision
+        {
+            return Ok(());
+        }
+        self.validate_embedding(document.embedding.as_deref())?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO knowledge_documents
              (center_id,title,content,service,error_code,version,metadata,title_tokens,content_tokens,
-              service_tokens,error_code_tokens,revision,deleted,embedding,embedding_sha256)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+              service_tokens,error_code_tokens,revision,deleted,origin,embedding,embedding_sha256)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(center_id) DO UPDATE SET title=excluded.title, content=excluded.content,
               service=excluded.service, error_code=excluded.error_code, version=excluded.version,
               metadata=excluded.metadata, title_tokens=excluded.title_tokens,
               content_tokens=excluded.content_tokens, service_tokens=excluded.service_tokens,
               error_code_tokens=excluded.error_code_tokens, revision=excluded.revision,
-              deleted=excluded.deleted, embedding=excluded.embedding,
+              deleted=excluded.deleted, origin=excluded.origin, embedding=excluded.embedding,
               embedding_sha256=excluded.embedding_sha256",
             params![document.center_id, document.title, document.content, document.service,
                 document.error_code, document.version, document.metadata.to_string(),
                 document.title_tokens, document.content_tokens, document.service_tokens,
                 document.error_code_tokens, document.revision, document.deleted as i32,
-                document.embedding.as_deref().map(encode_f32), embedding_sha256(document.embedding.as_deref())],
+                document.origin, document.embedding.as_deref().map(encode_f32), embedding_sha256(document.embedding.as_deref())],
         )?;
         transaction.execute(
             "DELETE FROM knowledge_fts WHERE center_id = ?1",
@@ -128,17 +159,21 @@ impl SqliteKnowledgeStore {
                 )?;
             }
         }
+        transaction.execute(
+            "UPDATE knowledge_sync_state SET revision = ?1 WHERE id = 1 AND revision < ?1",
+            params![document.revision],
+        )?;
         transaction.commit()
     }
     pub fn get(&self, center_id: &str) -> rusqlite::Result<Option<StoredDocument>> {
-        self.connection.query_row("SELECT center_id,title,content,service,error_code,version,metadata,title_tokens,content_tokens,service_tokens,error_code_tokens,revision,deleted,embedding FROM knowledge_documents WHERE center_id = ?1", params![center_id], read_document).optional()
+        self.connection.query_row("SELECT center_id,title,content,service,error_code,version,metadata,title_tokens,content_tokens,service_tokens,error_code_tokens,revision,deleted,origin,embedding FROM knowledge_documents WHERE center_id = ?1", params![center_id], read_document).optional()
     }
     pub fn keyword_search(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<KeywordHit>> {
         let terms = query
             .split_whitespace()
             .map(|term| format!("\"{}\"", term.replace('"', "")))
             .collect::<Vec<_>>()
-            .join(" OR ");
+            .join(" AND ");
         if terms.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -153,7 +188,7 @@ impl SqliteKnowledgeStore {
             .collect()
     }
     pub fn vector_candidates(&self) -> rusqlite::Result<Vec<(String, Vec<f32>)>> {
-        let mut statement = self.connection.prepare("SELECT knowledge_vec.center_id, knowledge_vec.embedding FROM knowledge_vec JOIN knowledge_documents USING(center_id) WHERE knowledge_documents.deleted = 0")?;
+        let mut statement = self.connection.prepare("SELECT knowledge_vec.center_id, knowledge_vec.embedding FROM knowledge_vec JOIN knowledge_documents USING(center_id) WHERE knowledge_documents.deleted = 0 AND knowledge_documents.origin = 'center'")?;
         statement
             .query_map([], |row| {
                 let bytes: Vec<u8> = row.get(1)?;
@@ -164,7 +199,7 @@ impl SqliteKnowledgeStore {
 }
 
 fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDocument> {
-    let embedding: Option<Vec<u8>> = row.get(13)?;
+    let embedding: Option<Vec<u8>> = row.get(14)?;
     Ok(StoredDocument {
         center_id: row.get(0)?,
         title: row.get(1)?,
@@ -179,8 +214,43 @@ fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDocument> {
         error_code_tokens: row.get(10)?,
         revision: row.get(11)?,
         deleted: row.get::<_, i32>(12)? != 0,
+        origin: row.get(13)?,
         embedding: embedding.map(|bytes| decode_f32(&bytes)),
     })
+}
+
+impl SqliteKnowledgeStore {
+    fn validate_embedding(&self, embedding: Option<&[f32]>) -> rusqlite::Result<()> {
+        let Some(embedding) = embedding else {
+            return Ok(());
+        };
+        if embedding.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "embedding dimension must be positive".into(),
+            ));
+        }
+        let current: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM knowledge_meta WHERE key = 'embedding_dim'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match current {
+            Some(value) if value != embedding.len().to_string() => Err(
+                rusqlite::Error::InvalidParameterName("embedding dimension mismatch".into()),
+            ),
+            Some(_) => Ok(()),
+            None => {
+                self.connection.execute(
+                    "INSERT INTO knowledge_meta(key,value) VALUES ('embedding_dim',?1)",
+                    params![embedding.len().to_string()],
+                )?;
+                Ok(())
+            }
+        }
+    }
 }
 
 pub fn encode_f32(values: &[f32]) -> Vec<u8> {
@@ -224,6 +294,7 @@ mod tests {
             error_code_tokens: "e_busy".into(),
             revision,
             deleted: false,
+            origin: "center".into(),
             embedding,
         }
     }
@@ -245,5 +316,31 @@ mod tests {
         store.upsert(&deleted).unwrap();
         assert!(store.keyword_search("队", 10).unwrap().is_empty());
         assert!(store.get("a").unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn older_revision_cannot_regress_document_or_cursor() {
+        let mut store = SqliteKnowledgeStore::open_in_memory().unwrap();
+        store
+            .upsert(&document("a", 2, Some(vec![1.0, 0.0])))
+            .unwrap();
+        store
+            .upsert(&document("a", 1, Some(vec![0.0, 1.0])))
+            .unwrap();
+        assert_eq!(store.get("a").unwrap().unwrap().revision, 2);
+        assert_eq!(store.revision().unwrap(), 2);
+    }
+
+    #[test]
+    fn embedding_dimension_is_fixed_per_index() {
+        let mut store = SqliteKnowledgeStore::open_in_memory().unwrap();
+        store
+            .upsert(&document("a", 1, Some(vec![1.0, 0.0])))
+            .unwrap();
+        assert!(
+            store
+                .upsert(&document("b", 2, Some(vec![1.0, 0.0, 0.0])))
+                .is_err()
+        );
     }
 }

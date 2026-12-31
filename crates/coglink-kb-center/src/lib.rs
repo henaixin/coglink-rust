@@ -42,6 +42,7 @@ pub enum SyncError {
     RevisionGap { expected: i64, actual: i64 },
     InvalidRange,
     EmptyVersion,
+    InvalidEmbedding { expected: usize, actual: usize },
 }
 impl std::fmt::Display for SyncError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -52,6 +53,10 @@ impl std::fmt::Display for SyncError {
             ),
             Self::InvalidRange => formatter.write_str("sync range is invalid"),
             Self::EmptyVersion => formatter.write_str("sync version is empty"),
+            Self::InvalidEmbedding { expected, actual } => write!(
+                formatter,
+                "embedding dimension mismatch: expected {expected}, got {actual}"
+            ),
         }
     }
 }
@@ -145,9 +150,14 @@ impl CenterKnowledge {
             .await?;
         let changes = payloads
             .into_iter()
-            .filter_map(|payload| serde_json::from_value::<KnowledgeChunk>(payload).ok())
-            .map(document_from_chunk)
-            .collect::<Vec<_>>();
+            .map(|payload| {
+                serde_json::from_value::<KnowledgeChunk>(payload)
+                    .map(document_from_chunk)
+                    .map_err(|error| {
+                        sqlx::Error::Protocol(format!("invalid knowledge delta payload: {error}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let to_revision = changes
             .iter()
             .map(|document| document.revision)

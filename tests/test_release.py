@@ -1,6 +1,8 @@
 import json
+import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
@@ -45,3 +47,36 @@ def test_skill_package_has_only_manifest_files(tmp_path: Path) -> None:
     assert "admin.yaml" in listing
     assert "manifest.json" in listing
     assert "admin-000000" not in listing
+
+
+def test_skill_archives_match_allowlists_and_internal_sums(tmp_path: Path) -> None:
+    for component, version, root_name, expected_count in (
+        ("client-skill", "2.3.0", "CogLink-Client-Skill-2.3.0", 35),
+        ("admin-skill", "2.3.2", "CogLink-Admin-2.3.2", 6),
+    ):
+        dist = tmp_path / component
+        result = run("package-skill", component, version, "skills", str(dist))
+        assert result.returncode == 0, result.stderr
+        archive = dist / f"{root_name}.tar.gz"
+        with tarfile.open(archive) as package:
+            files = [member.name for member in package.getmembers() if member.isfile()]
+            assert len(files) == expected_count
+            assert all(name.startswith(f"{root_name}/") for name in files)
+        assert subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "verify-release.py"), str(dist), "--tag", f"{component}-v{version}"],
+            check=False,
+        ).returncode == 0
+
+
+def test_extra_and_missing_skill_files_fail(tmp_path: Path) -> None:
+    source = tmp_path / "skills"
+    shutil.copytree(ROOT / "skills", source)
+    (source / "client" / ".env").write_text("Authorization: sentinel\n", encoding="utf-8")
+    result = run("package-skill", "client-skill", "2.3.0", str(source), str(tmp_path / "extra"))
+    assert result.returncode == 1
+
+    shutil.rmtree(source)
+    shutil.copytree(ROOT / "skills", source)
+    (source / "client" / "ask" / "SKILL.md").unlink()
+    result = run("package-skill", "client-skill", "2.3.0", str(source), str(tmp_path / "missing"))
+    assert result.returncode == 1

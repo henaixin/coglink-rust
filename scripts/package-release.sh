@@ -19,6 +19,14 @@ python3 "$(dirname "$0")/release.py" parse-tag "center-v${version}" >/dev/null
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$output"
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
 if [[ "$component" == client-skill || "$component" == admin-skill ]]; then
   python3 "$repo_root/scripts/release.py" package-skill "$component" "$version" "$repo_root/skills" "$output"
   exit 0
@@ -46,13 +54,15 @@ if [[ "$target" == *windows* ]]; then
 fi
 sed "s/^  id: site$/  id: $environment/" "$repo_root/configs/site.yaml.example" > "$root/config/site.yaml"
 
-hash=$(sha256sum "$root/bin/$binary_name" | cut -d' ' -f1)
-config_hash=$(sha256sum "$root/config/site.yaml" | cut -d' ' -f1)
+hash=$(sha256_file "$root/bin/$binary_name")
+config_hash=$(sha256_file "$root/config/site.yaml")
 size=$(wc -c < "$root/bin/$binary_name" | tr -d ' ')
 config_size=$(wc -c < "$root/config/site.yaml" | tr -d ' ')
 plink_artifact=""
 if [[ -f "$root/bin/plink.exe" ]]; then
-  plink_artifact=",\n    {\"path\": \"bin/plink.exe\", \"sha256\": \"$(sha256sum "$root/bin/plink.exe" | cut -d' ' -f1)\", \"size\": $(wc -c < "$root/bin/plink.exe" | tr -d ' ')}"
+  plink_artifact=$(printf ',\n    {"path": "bin/plink.exe", "sha256": "%s", "size": %s}' \
+    "$(sha256_file "$root/bin/plink.exe")" \
+    "$(wc -c < "$root/bin/plink.exe" | tr -d ' ')")
 fi
 cat > "$root/manifest.json" <<EOF
 {
@@ -64,7 +74,7 @@ cat > "$root/manifest.json" <<EOF
   "target": "$target",
   "environment": "$environment",
   "config_sha256": "$config_hash",
-  "plink_sha256": $(if [[ -f "$root/bin/plink.exe" ]]; then printf '"%s"' "$(sha256sum "$root/bin/plink.exe" | cut -d' ' -f1)"; else printf 'null'; fi),
+  "plink_sha256": $(if [[ -f "$root/bin/plink.exe" ]]; then printf '"%s"' "$(sha256_file "$root/bin/plink.exe")"; else printf 'null'; fi),
   "gpui_revision": "${GPUI_REVISION:-workspace}",
   "sqlite_vec_version": "pinned",
   "embedding_model": "coglink-embedding",
@@ -78,4 +88,4 @@ cat > "$root/manifest.json" <<EOF
 EOF
 archive="$output/$root_name.tar.gz"
 tar -C "$staging" -czf "$archive" "$root_name"
-printf '%s  %s\n' "$(sha256sum "$archive" | cut -d' ' -f1)" "$(basename "$archive")" > "$output/SHA-256SUMS"
+printf '%s  %s\n' "$(sha256_file "$archive")" "$(basename "$archive")" > "$output/SHA-256SUMS"

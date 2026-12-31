@@ -16,6 +16,7 @@ pub struct SearchResult {
     pub error_code: Option<String>,
     pub version: Option<String>,
     pub origin: String,
+    pub metadata: serde_json::Value,
     pub score: f64,
     pub keyword_score: f64,
     pub vector_score: f64,
@@ -34,6 +35,7 @@ pub struct SearchFilter {
 pub enum SearchError {
     Storage(rusqlite::Error),
     InvalidWeights,
+    InvalidQueryEmbedding { expected: usize, actual: usize },
 }
 impl std::fmt::Display for SearchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -42,6 +44,10 @@ impl std::fmt::Display for SearchError {
             Self::InvalidWeights => {
                 formatter.write_str("search weights must be finite and non-negative")
             }
+            Self::InvalidQueryEmbedding { expected, actual } => write!(
+                formatter,
+                "query embedding dimension mismatch: expected {expected}, got {actual}"
+            ),
         }
     }
 }
@@ -116,6 +122,15 @@ impl LocalKnowledgeIndex {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        if let Some(query_embedding) = query_embedding
+            && let Some(expected) = self.store.embedding_dimension()?
+            && query_embedding.len() != expected
+        {
+            return Err(SearchError::InvalidQueryEmbedding {
+                expected,
+                actual: query_embedding.len(),
+            });
+        }
         let keyword_hits = self
             .store
             .keyword_search(&tokenize(query), limit.saturating_mul(4))?;
@@ -171,14 +186,11 @@ impl LocalKnowledgeIndex {
                     error_code: document.error_code,
                     version: document.version,
                     origin: document.origin,
+                    metadata: document.metadata,
                     score: final_score,
                     keyword_score,
                     vector_score,
-                    vector_distance: if vector_score > 0.0 {
-                        Some(1.0 - vector_score)
-                    } else {
-                        None
-                    },
+                    vector_distance: query_embedding.map(|_| 1.0 - vector_score),
                     final_score,
                 })
             })
@@ -277,9 +289,24 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].center_id, "队列");
         assert!(results[0].keyword_score > 0.0 && results[0].vector_score < 1.0);
+        assert_eq!(results[0].metadata, serde_json::json!({}));
+        assert_eq!(results[0].vector_distance, Some(1.0));
     }
     #[test]
     fn cosine_rejects_dimension_mismatch() {
         assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn search_rejects_query_embedding_dimension_mismatch() {
+        let mut index = LocalKnowledgeIndex::open_in_memory(0.6, 0.4).unwrap();
+        index.apply(&document("队列", vec![1.0, 0.0])).unwrap();
+        assert!(matches!(
+            index.search("队列", Some(&[1.0, 0.0, 0.0]), 1),
+            Err(SearchError::InvalidQueryEmbedding {
+                expected: 2,
+                actual: 3
+            })
+        ));
     }
 }

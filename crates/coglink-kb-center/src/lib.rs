@@ -86,6 +86,7 @@ pub struct TokenizedDocument {
 pub struct CenterKnowledge {
     storage: PgStorage,
     version: String,
+    embedding_dimension: usize,
 }
 
 impl CenterKnowledge {
@@ -93,9 +94,39 @@ impl CenterKnowledge {
         Self {
             storage,
             version: version.into(),
+            embedding_dimension: 1536,
+        }
+    }
+    pub fn new_with_embedding_dimension(
+        storage: PgStorage,
+        version: impl Into<String>,
+        embedding_dimension: usize,
+    ) -> Self {
+        Self {
+            storage,
+            version: version.into(),
+            embedding_dimension,
         }
     }
     pub async fn upsert(&self, document: &KnowledgeDocument) -> Result<(), sqlx::Error> {
+        if let Some(embedding) = document.embedding.as_deref()
+            && embedding.len() != self.embedding_dimension
+        {
+            return Err(sqlx::Error::Protocol(format!(
+                "embedding dimension mismatch: expected {}, got {}",
+                self.embedding_dimension,
+                embedding.len()
+            )));
+        }
+        if document
+            .embedding
+            .as_deref()
+            .is_some_and(|embedding| embedding.is_empty())
+        {
+            return Err(sqlx::Error::Protocol(
+                "embedding dimension must be positive".into(),
+            ));
+        }
         let tokenized = document.tokenized();
         let embedding = document.embedding.as_deref().map(encode_f32);
         let chunk = KnowledgeChunk {

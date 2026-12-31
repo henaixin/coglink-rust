@@ -109,11 +109,31 @@ impl SqliteKnowledgeStore {
         )
     }
     pub fn set_sync_state(&self, revision: i64, version: &str) -> rusqlite::Result<()> {
+        let indexed_revision: i64 = self.connection.query_row(
+            "SELECT COALESCE(MAX(revision), 0) FROM knowledge_documents",
+            [],
+            |row| row.get(0),
+        )?;
+        if revision > indexed_revision {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "sync revision is ahead of indexed documents".into(),
+            ));
+        }
         self.connection.execute(
             "UPDATE knowledge_sync_state SET revision = ?1, version = ?2 WHERE id = 1 AND revision <= ?1",
             params![revision, version],
         )?;
         Ok(())
+    }
+    pub fn embedding_dimension(&self) -> rusqlite::Result<Option<usize>> {
+        self.connection
+            .query_row(
+                "SELECT value FROM knowledge_meta WHERE key = 'embedding_dim'",
+                [],
+                |row| row.get::<_, String>(0).map(|value| value.parse().ok()),
+            )
+            .optional()
+            .map(|value| value.flatten())
     }
     pub fn upsert(&mut self, document: &StoredDocument) -> rusqlite::Result<()> {
         if let Some(current) = self.get(&document.center_id)?
@@ -342,5 +362,14 @@ mod tests {
                 .upsert(&document("b", 2, Some(vec![1.0, 0.0, 0.0])))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sync_cursor_cannot_advance_past_indexed_revision() {
+        let mut store = SqliteKnowledgeStore::open_in_memory().unwrap();
+        store.upsert(&document("a", 2, None)).unwrap();
+        assert!(store.set_sync_state(3, "v1").is_err());
+        store.set_sync_state(2, "v1").unwrap();
+        assert_eq!(store.revision().unwrap(), 2);
     }
 }

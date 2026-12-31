@@ -101,8 +101,8 @@ impl SqliteKnowledgeStore {
         );
         for (key, value) in [
             ("tokenizer", TOKENIZER_VERSION),
-            ("model", ""),
-            ("model_revision", ""),
+            ("model", "coglink-embedding"),
+            ("model_revision", "v1"),
             ("vector_format", VECTOR_FORMAT),
             ("sqlite_vec_version", SQLITE_VEC_VERSION),
             ("index_schema_version", "knowledge-v2"),
@@ -122,6 +122,9 @@ impl SqliteKnowledgeStore {
             ("tokenizer", TOKENIZER_VERSION),
             ("vector_format", VECTOR_FORMAT),
             ("sqlite_vec_version", SQLITE_VEC_VERSION),
+            ("model", "coglink-embedding"),
+            ("model_revision", "v1"),
+            ("index_schema_version", "knowledge-v2"),
         ]
         .into_iter()
         .all(|(key, expected)| {
@@ -134,10 +137,14 @@ impl SqliteKnowledgeStore {
                 .map(|value| value == expected)
                 .unwrap_or(false)
         });
-        Ok(Self {
+        let mut store = Self {
             connection,
             vector_index_usable: compatible,
-        })
+        };
+        if !compatible {
+            store.rebuild_vector_index()?;
+        }
+        Ok(store)
     }
     pub fn revision(&self) -> rusqlite::Result<i64> {
         self.connection.query_row(
@@ -222,6 +229,7 @@ impl SqliteKnowledgeStore {
             transaction.execute("INSERT INTO knowledge_fts(center_id,title,content,service,error_code) VALUES (?1,?2,?3,?4,?5)",
                 params![document.center_id, document.title_tokens, document.content_tokens, document.service_tokens, document.error_code_tokens])?;
             if self.vector_index_usable
+                && document.origin == "center"
                 && let Some(embedding) = &document.embedding
             {
                 let encoded_embedding = encode_f32(embedding);
@@ -291,13 +299,62 @@ impl SqliteKnowledgeStore {
         Ok(sql.is_some_and(|value| value.contains("VIRTUAL TABLE")))
     }
     fn ensure_vector_table(&mut self, dimension: usize) -> rusqlite::Result<()> {
-        if !self.vector_index_usable || self.vector_table_is_virtual()? {
+        if !self.vector_index_usable {
             return Ok(());
         }
+        if self.vector_table_is_virtual()? {
+            return Ok(());
+        }
+        self.rebuild_vector_index_with_dimension(dimension)?;
+        Ok(())
+    }
+    fn rebuild_vector_index(&mut self) -> rusqlite::Result<()> {
+        let dimension: Option<usize> = self
+            .connection
+            .query_row(
+                "SELECT value FROM knowledge_meta WHERE key = 'embedding_dim'",
+                [],
+                |row| row.get::<_, String>(0).map(|value| value.parse().ok()),
+            )
+            .optional()?
+            .flatten();
+        if let Some(dimension) = dimension {
+            self.rebuild_vector_index_with_dimension(dimension)?;
+        }
+        self.connection.execute_batch(
+            "UPDATE knowledge_meta SET value = 'fts5-cjk-v1' WHERE key = 'tokenizer';
+             UPDATE knowledge_meta SET value = 'f32le' WHERE key = 'vector_format';
+             UPDATE knowledge_meta SET value = 'v0.1.9' WHERE key = 'sqlite_vec_version';
+             UPDATE knowledge_meta SET value = 'coglink-embedding' WHERE key = 'model';
+             UPDATE knowledge_meta SET value = 'v1' WHERE key = 'model_revision';
+             UPDATE knowledge_meta SET value = 'knowledge-v2' WHERE key = 'index_schema_version';",
+        )?;
+        self.vector_index_usable = true;
+        Ok(())
+    }
+    fn rebuild_vector_index_with_dimension(&mut self, dimension: usize) -> rusqlite::Result<()> {
         self.connection.execute_batch("DROP TABLE knowledge_vec")?;
         self.connection.execute_batch(&format!(
             "CREATE VIRTUAL TABLE knowledge_vec USING vec0(embedding float[{dimension}], +center_id text)"
         ))?;
+        let mut statement = self.connection.prepare(
+            "SELECT center_id, embedding FROM knowledge_documents
+             WHERE deleted = 0 AND origin = 'center' AND embedding IS NOT NULL",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let bytes: Vec<u8> = row.get(1)?;
+                Ok((row.get::<_, String>(0)?, bytes))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (center_id, bytes) in rows {
+            if decode_f32(&bytes).len() == dimension {
+                self.connection.execute(
+                    "INSERT INTO knowledge_vec(embedding,center_id) VALUES (?1,?2)",
+                    params![bytes, center_id],
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -482,5 +539,42 @@ mod tests {
                 .unwrap()
                 .starts_with('v')
         );
+    }
+
+    #[test]
+    fn migration_preserves_vectors_and_rebuilds_incompatible_metadata() {
+        let path = std::env::temp_dir().join(format!("coglink-kb-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut store = SqliteKnowledgeStore::open(&path).unwrap();
+            store
+                .upsert(&document("a", 1, Some(vec![1.0, 0.0])))
+                .unwrap();
+            store
+                .upsert(&document("b", 2, Some(vec![0.0, 1.0])))
+                .unwrap();
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "UPDATE knowledge_meta SET value = 'old-tokenizer' WHERE key = 'tokenizer'",
+                    [],
+                )
+                .unwrap();
+        }
+        let store = SqliteKnowledgeStore::open(&path).unwrap();
+        assert_eq!(store.vector_candidates().unwrap().len(), 2);
+        let tokenizer: String = store
+            .connection
+            .query_row(
+                "SELECT value FROM knowledge_meta WHERE key = 'tokenizer'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tokenizer, TOKENIZER_VERSION);
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -4,52 +4,75 @@ use coglink_config::{ConfigDocument, RuntimeConfig};
 use coglink_protocol::{QueryEmbeddingRequest, QueryEmbeddingResponse, ServiceIdentity};
 use serde_json::json;
 
-const EMBEDDING_MODEL: &str = "coglink-embedding";
-const EMBEDDING_MODEL_REVISION: &str = "v1";
-const EMBEDDING_DIMENSION: usize = 1536;
+#[derive(Clone)]
+struct EmbeddingSettings {
+    model: String,
+    revision: String,
+    dimension: usize,
+    format: String,
+}
 
 async fn query_embedding(
+    axum::extract::State(settings): axum::extract::State<EmbeddingSettings>,
     Json(request): Json<QueryEmbeddingRequest>,
 ) -> Result<Json<QueryEmbeddingResponse>, (StatusCode, Json<serde_json::Value>)> {
-    if request.embedding_model != EMBEDDING_MODEL || request.embedding_dim != EMBEDDING_DIMENSION {
+    if request.embedding_model != settings.model || request.embedding_dim != settings.dimension {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"embedding model or dimension mismatch"})),
         ));
     }
-    let embedding = deterministic_embedding(&request.text);
+    if request.text.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"text must not be empty"})),
+        ));
+    }
+    let embedding = deterministic_embedding(&request.text, settings.dimension);
     let bytes = embedding
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
     Ok(Json(QueryEmbeddingResponse {
-        embedding_model: EMBEDDING_MODEL.into(),
-        embedding_model_revision: EMBEDDING_MODEL_REVISION.into(),
-        embedding_dim: EMBEDDING_DIMENSION,
-        vector_format: "f32le".into(),
+        embedding_model: settings.model,
+        embedding_model_revision: settings.revision,
+        embedding_dim: settings.dimension,
+        vector_format: settings.format,
         embedding: STANDARD.encode(bytes),
     }))
 }
 
-fn deterministic_embedding(text: &str) -> Vec<f32> {
-    let mut vector = vec![0.0; EMBEDDING_DIMENSION];
+fn deterministic_embedding(text: &str, dimensions: usize) -> Vec<f32> {
+    let mut vector = vec![0.0; dimensions];
     for token in text.split_whitespace() {
         let hash = token.bytes().fold(0_u64, |value, byte| {
             value.wrapping_mul(31).wrapping_add(byte as u64)
         });
-        vector[(hash as usize) % EMBEDDING_DIMENSION] += 1.0;
+        vector[(hash as usize) % dimensions] += 1.0;
     }
     vector
 }
 
-fn router() -> Router {
-    Router::new().route("/api/v1/kb/query-embedding", post(query_embedding))
+fn router(settings: EmbeddingSettings) -> Router {
+    Router::new()
+        .route("/api/v1/kb/query-embedding", post(query_embedding))
+        .with_state(settings)
 }
 
 #[tokio::main]
 async fn main() {
     let config = RuntimeConfig::default();
-    let document = ConfigDocument::default_for(&config.environment);
+    let document = std::env::var("COGLINK_CONFIG")
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|yaml| ConfigDocument::from_yaml(&yaml).ok())
+        .unwrap_or_else(|| ConfigDocument::default_for(&config.environment));
+    let settings = EmbeddingSettings {
+        model: document.center.knowledge.embedding_model.clone(),
+        revision: document.center.knowledge.embedding_model_revision.clone(),
+        dimension: document.center.knowledge.embedding_dim as usize,
+        format: document.center.knowledge.vector_format.clone(),
+    };
     let identity = ServiceIdentity::new("coglink-center");
     println!("{} ready for {}", identity.name, config.environment);
     let listener = tokio::net::TcpListener::bind((
@@ -58,7 +81,7 @@ async fn main() {
     ))
     .await
     .expect("bind Center HTTP listener");
-    axum::serve(listener, router())
+    axum::serve(listener, router(settings))
         .await
         .expect("serve Center HTTP routes");
 }

@@ -88,6 +88,13 @@ impl RemoteQueryEmbeddingClient {
             .json::<QueryEmbeddingResponse>()
             .await
             .ok()?;
+        if response.embedding_model != self.model
+            || response.embedding_model_revision != "v1"
+            || response.embedding_dim != self.dimensions
+            || response.vector_format != "f32le"
+        {
+            return None;
+        }
         let bytes = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             response.embedding,

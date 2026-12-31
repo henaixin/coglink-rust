@@ -58,7 +58,7 @@ def config_values(config: str) -> set[bytes]:
 
     collect_json(parsed)
     sensitive = re.compile(
-        r"(?m)^(?P<indent>[ \t]*)[\"']?(?:secret|token|password|authorization|ca[_-]?pem|enroll)[^:\"']*[\"']?\s*:\s*(?P<value>.*)$",
+        r"(?m)^(?P<indent>[ \t]*)[\"']?[A-Za-z0-9_-]*(?:secret|token|password|authorization|ca[_-]?pem|enroll)[A-Za-z0-9_-]*[\"']?\s*:\s*(?P<value>.*)$",
         re.IGNORECASE,
     )
     lines = config.splitlines()

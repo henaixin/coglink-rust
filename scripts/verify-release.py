@@ -10,7 +10,7 @@ import re
 import tarfile
 from pathlib import Path
 
-from release import ADMIN_FILES, CLIENT_FILES, parse_tag
+from release import ADMIN_FILES, CLIENT_FILES, parse_tag, public_admin_yaml
 
 
 def digest(data: bytes) -> str:
@@ -34,6 +34,15 @@ def expected_identity(archive: Path) -> tuple[str, str]:
 
 
 def verify_skill(package: tarfile.TarFile, root: str, manifest: dict, component: str) -> None:
+    required = {"schema", "component", "version", "center_id", "api_version", "platform", "built_at", "commit", "reproducible", "secrets", "files"}
+    if not required.issubset(manifest):
+        fail(f"Skill manifest is incomplete for {component}")
+    if manifest["schema"] != "coglink.package/v2" or manifest["reproducible"] is not False:
+        fail(f"Skill manifest contract mismatch for {component}")
+    if not isinstance(manifest["secrets"], dict) or manifest["secrets"].get("embedded") is not False:
+        fail(f"Skill package embeds secrets: {root}")
+    if component == "admin-skill" and manifest["secrets"].get("rotation") != "edit-yaml":
+        fail("Admin Skill rotation must be edit-yaml")
     expected_paths = set(CLIENT_FILES if component == "client-skill" else ("admin.yaml", *ADMIN_FILES))
     entries = manifest.get("files")
     if not isinstance(entries, list) or {entry.get("path") for entry in entries} != expected_paths:
@@ -60,14 +69,44 @@ def verify_skill(package: tarfile.TarFile, root: str, manifest: dict, component:
         content = package.extractfile(member).read()
         if digest(content) != entry["sha256"] or len(content) != entry["size"] or f"{member.mode & 0o777:04o}" != entry["mode"]:
             fail(f"Skill file mismatch: {root}/{entry['path']}")
-    if manifest.get("secrets", {}).get("embedded") is not False:
-        fail(f"Skill package embeds secrets: {root}")
+    if component == "admin-skill":
+        admin_yaml = package.extractfile(f"{root}/admin.yaml").read().decode()
+        if admin_yaml != public_admin_yaml():
+            fail("Admin admin.yaml must match the public runtime-placeholder template")
 
 
 def verify_binary(package: tarfile.TarFile, root: str, manifest: dict, component: str) -> None:
+    required = {
+        "schema_version", "product", "site_id", "version", "component", "target", "environment",
+        "config_sha256", "plink_sha256", "gpui_revision", "sqlite_vec_version", "embedding_model",
+        "embedding_model_revision", "embedding_dim", "artifacts",
+    }
+    if not required.issubset(manifest):
+        fail(f"binary manifest is incomplete: {root}")
+    target_match = re.fullmatch(
+        r"coglink-(?:center|client|edge)-.+-(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-apple-darwin)-.+",
+        root,
+    )
+    if not target_match or manifest["target"] != target_match.group(1):
+        fail(f"binary target does not match archive root: {root}")
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         fail(f"binary artifacts are missing: {root}")
+    binary_name = f"bin/coglink-{component}"
+    if "windows" in manifest["target"]:
+        binary_name += ".exe"
+    expected_paths = {binary_name, "config/site.yaml"}
+    if "windows" in manifest["target"]:
+        expected_paths.add("bin/plink.exe")
+    if {artifact.get("path") for artifact in artifacts} != expected_paths:
+        fail(f"binary artifact list mismatch: {root}")
+    regular = {
+        member.name.removeprefix(f"{root}/")
+        for member in package.getmembers()
+        if member.isfile() and member.name.startswith(f"{root}/")
+    }
+    if regular != expected_paths | {"manifest.json"}:
+        fail(f"binary archive file list mismatch: {root}")
     artifact_paths = set()
     for artifact in artifacts:
         path = artifact.get("path")
@@ -103,6 +142,8 @@ def verify_archive(archive: Path, expected_component: str | None, expected_versi
             fail(f"archive must contain one manifest: {archive.name}")
         manifest_member = manifests[0]
         root = manifest_member.name.rsplit("/", 1)[0]
+        if root != archive.name.removesuffix(".tar.gz"):
+            fail(f"archive root does not match filename: {archive.name}")
         manifest = json.load(package.extractfile(manifest_member))
         if manifest.get("component") != component or manifest.get("version") != version:
             fail(f"manifest identity mismatch: {archive.name}")

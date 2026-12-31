@@ -13,7 +13,7 @@ PLACEHOLDERS = {"change-me", "__RUNTIME_EDGE_ENROLL__", "__RUNTIME_ADMIN_TOKEN__
 PEM = re.compile(rb"-----BEGIN [^-]+-----")
 URL = re.compile(rb"(?:postgres|postgresql|mysql|sqlite)://[^\s\"']+", re.IGNORECASE)
 KEY_VALUE = re.compile(
-    rb"(?:session[_-]?secret|admin[_-]?token|enrollment[_-]?token|authorization)\s*[:=]\s*(['\"]?)([^\r\n,}\]]+)\1",
+    rb"[\"']?(?:session[_-]?secret|admin[_-]?token|enrollment[_-]?token|authorization)[\"']?\s*[:=]\s*(['\"]?)([^\r\n,}\]]+)\1",
     re.IGNORECASE,
 )
 
@@ -47,6 +47,8 @@ def suspicious_values(content: bytes) -> set[bytes]:
         if value
         and b"<" not in value
         and b"`" not in value
+        and b"{" not in value
+        and b"}" not in value
         and not any(placeholder.encode() in value for placeholder in PLACEHOLDERS)
     }
 

@@ -1,0 +1,90 @@
+name: Component Release
+
+on:
+  push:
+    tags:
+      - 'center-v*'
+      - 'client-v*'
+      - 'edge-v*'
+      - 'client-skill-v*'
+      - 'admin-skill-v*'
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Component to package
+        required: true
+        type: choice
+        options: [center, client, edge, client-skill, admin-skill]
+      version:
+        description: SemVer without the leading v
+        required: true
+        type: string
+      dry_run:
+        description: Validate the archive without creating a GitHub Release
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ inputs.component != 'client-skill' && inputs.component != 'admin-skill' }}
+      - name: Resolve component and version
+        id: release
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag="${{ inputs.component }}-v${{ inputs.version }}"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          result=$(python3 scripts/release.py parse-tag "$tag")
+          echo "component=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["component"])' <<<"$result")" >> "$GITHUB_OUTPUT"
+          echo "version=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' <<<"$result")" >> "$GITHUB_OUTPUT"
+      - name: Build binary component
+        if: ${{ steps.release.outputs.component == 'center' || steps.release.outputs.component == 'client' || steps.release.outputs.component == 'edge' }}
+        run: cargo build --release -p coglink-${{ steps.release.outputs.component }}
+      - name: Package selected component
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [[ "${{ steps.release.outputs.component }}" == *-skill ]]; then
+            python3 scripts/release.py package-skill "${{ steps.release.outputs.component }}" "${{ steps.release.outputs.version }}" skills dist
+          else
+            scripts/package-release.sh "${{ steps.release.outputs.version }}" x86_64-unknown-linux-gnu site dist "${{ steps.release.outputs.component }}"
+          fi
+      - name: Validate package and sensitive values
+        run: |
+          python3 scripts/verify-no-secrets.py dist
+          python3 scripts/verify-release.py dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: component-release
+          path: dist
+
+  publish:
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: component-release
+          path: dist
+      - name: Publish the already validated component release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag="${{ inputs.component }}-v${{ inputs.version }}"
+          fi
+          gh release create "$tag" dist/*.tar.gz dist/SHA-256SUMS --generate-notes

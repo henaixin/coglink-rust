@@ -14,8 +14,9 @@ from pathlib import Path
 PLACEHOLDERS = {"change-me", "...", "…", "***", "******", "483920", "__RUNTIME_EDGE_ENROLL__", "__RUNTIME_ADMIN_TOKEN__", "__RUNTIME_CA_PEM__", "center.example.invalid"}
 PEM = re.compile(rb"-----BEGIN [^-]+-----")
 URL = re.compile(rb"(?:postgres|postgresql|mysql|sqlite)://[^\s\"']+", re.IGNORECASE)
+SENSITIVE_KEY_TEXT = r"(?:[A-Za-z0-9_-]+\.)?(?:session[_-]?secret|admin[_-]?token|enrollment[_-]?token|authorization|ca[_-]?pem|(?:db[_-]?)?password|edge[_-]?enroll|token)"
 KEY_VALUE = re.compile(
-    rb"[\"']?[A-Za-z0-9_.-]*(?:secret|token|password|authorization|ca[_-]?pem|enroll)[A-Za-z0-9_.-]*[\"']?\s*[:=]\s*(['\"]?)([^\r\n,}\]]+)\1",
+    rb"(?:^|[\s{,])[\"']?" + SENSITIVE_KEY_TEXT.encode() + rb"[\"']?\s*:\s*(['\"]?)([^\r\n,}\]]+)\1",
     re.IGNORECASE,
 )
 
@@ -58,16 +59,29 @@ def config_values(config: str) -> set[bytes]:
 
     collect_json(parsed)
     sensitive = re.compile(
-        r"(?m)^(?P<indent>[ \t]*)(?:-[ \t]*)?[\"']?[A-Za-z0-9_.-]*(?:secret|token|password|authorization|ca[_-]?pem|enroll)[A-Za-z0-9_.-]*[\"']?\s*:\s*(?P<value>.*)$",
+        rf"(?m)^(?P<indent>[ \t]*)(?:-[ \t]*)?[\"']?{SENSITIVE_KEY_TEXT}[\"']?\s*:\s*(?P<value>.*)$",
         re.IGNORECASE,
     )
     lines = config.splitlines()
     for match in sensitive.finditer(config):
         value = match.group("value")
         add_text(value)
-        if re.fullmatch(r"[|>](?:[+-]?[1-9]|[1-9][+-])?", value.strip()):
+        if re.search(r"[|>](?:[+-]?[1-9]|[1-9][+-])?(?:\s+#.*)?$", value.strip()):
             indent = len(match.group("indent").replace("\t", "    "))
             line_index = config.count("\n", 0, match.start())
+            for continuation in lines[line_index + 1 :]:
+                if continuation.strip() and len(continuation) - len(continuation.lstrip()) <= indent:
+                    break
+                add_text(continuation.strip())
+    explicit = re.compile(
+        rf"(?m)^(?P<indent>[ \t]*)\?[ \t]*[\"']?(?P<key>{SENSITIVE_KEY_TEXT})[\"']?[ \t]*\n(?P=indent):[ \t]*(?P<value>.*)$",
+        re.IGNORECASE,
+    )
+    for match in explicit.finditer(config):
+        add_text(match.group("value"))
+        if re.search(r"[|>](?:[+-]?[1-9]|[1-9][+-])?(?:\s+#.*)?$", match.group("value").strip()):
+            indent = len(match.group("indent").replace("\t", "    "))
+            line_index = config.count("\n", 0, match.start()) + 1
             for continuation in lines[line_index + 1 :]:
                 if continuation.strip() and len(continuation) - len(continuation.lstrip()) <= indent:
                     break
@@ -114,8 +128,7 @@ def main() -> int:
                 content = package.extractfile(member).read()
                 if any(value in content for value in configured if value not in {b"change-me"}):
                     raise SystemExit(f"configured secret found in {archive.name}:{member.name}")
-                structured = Path(member.name).suffix.lower() in {".yaml", ".yml", ".json", ".md", ".txt", ".pem", ".crt"}
-                for value in suspicious_values(content, structured=structured):
+                for value in suspicious_values(content, structured=True):
                     if b"change-me" not in value and b"example.invalid" not in value and b"__RUNTIME_" not in value:
                         raise SystemExit(f"credential-shaped content found in {archive.name}:{member.name}")
     return 0

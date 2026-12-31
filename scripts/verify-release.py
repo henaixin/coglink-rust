@@ -21,19 +21,39 @@ def fail(message: str) -> None:
     raise SystemExit(message)
 
 
+TARGETS = r"(?:x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-apple-darwin)"
+
+
 def expected_identity(archive: Path) -> tuple[str, str]:
     name = archive.name.removesuffix(".tar.gz")
     match = re.fullmatch(r"CogLink-(Client-Skill|Admin)-(.+)", name)
     if match:
         return ("client-skill" if match.group(1) == "Client-Skill" else "admin-skill", match.group(2))
-    targets = r"(?:x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-apple-darwin)"
-    match = re.fullmatch(rf"coglink-(center|client|edge)-(.+)-{targets}-(.+)", name)
+    match = re.fullmatch(rf"coglink-(center|client|edge)-(.+)-({TARGETS})-(.+)", name)
     if not match:
         fail(f"cannot infer archive identity: {archive.name}")
     return match.group(1), match.group(2)
 
 
+def binary_metadata(archive: Path) -> tuple[str, str]:
+    name = archive.name.removesuffix(".tar.gz")
+    match = re.fullmatch(rf"coglink-(?:center|client|edge)-(.+)-({TARGETS})-(.+)", name)
+    if not match:
+        fail(f"cannot infer binary metadata: {archive.name}")
+    return match.group(2), match.group(3)
+
+
+def verify_members(package: tarfile.TarFile, root: str) -> None:
+    for member in package.getmembers():
+        if member.name == root or member.name.startswith(f"{root}/"):
+            if not (member.isdir() or member.isfile()):
+                fail(f"archive contains unsupported member: {member.name}")
+        else:
+            fail(f"archive contains member outside root: {member.name}")
+
+
 def verify_skill(package: tarfile.TarFile, root: str, manifest: dict, component: str) -> None:
+    verify_members(package, root)
     required = {"schema", "component", "version", "center_id", "api_version", "platform", "built_at", "commit", "reproducible", "secrets", "files"}
     if not required.issubset(manifest):
         fail(f"Skill manifest is incomplete for {component}")
@@ -75,7 +95,7 @@ def verify_skill(package: tarfile.TarFile, root: str, manifest: dict, component:
             fail("Admin admin.yaml must match the public runtime-placeholder template")
 
 
-def verify_binary(package: tarfile.TarFile, root: str, manifest: dict, component: str) -> None:
+def verify_binary(package: tarfile.TarFile, root: str, manifest: dict, component: str, target: str, environment: str) -> None:
     required = {
         "schema_version", "product", "site_id", "version", "component", "target", "environment",
         "config_sha256", "plink_sha256", "gpui_revision", "sqlite_vec_version", "embedding_model",
@@ -83,12 +103,20 @@ def verify_binary(package: tarfile.TarFile, root: str, manifest: dict, component
     }
     if not required.issubset(manifest):
         fail(f"binary manifest is incomplete: {root}")
-    target_match = re.fullmatch(
-        r"coglink-(?:center|client|edge)-.+-(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-apple-darwin)-.+",
-        root,
-    )
-    if not target_match or manifest["target"] != target_match.group(1):
+    if manifest["target"] != target or manifest["environment"] != environment:
         fail(f"binary target does not match archive root: {root}")
+    if (
+        manifest["schema_version"] != 1
+        or manifest["product"] != "coglink-rust"
+        or manifest["site_id"] != environment
+        or manifest["sqlite_vec_version"] != "pinned"
+        or manifest["embedding_model"] != "coglink-embedding"
+        or manifest["embedding_model_revision"] != "v1"
+        or manifest["embedding_dim"] != 1536
+        or not isinstance(manifest["gpui_revision"], str)
+        or not manifest["gpui_revision"]
+    ):
+        fail(f"binary manifest contract mismatch: {root}")
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         fail(f"binary artifacts are missing: {root}")
@@ -100,6 +128,7 @@ def verify_binary(package: tarfile.TarFile, root: str, manifest: dict, component
         expected_paths.add("bin/plink.exe")
     if {artifact.get("path") for artifact in artifacts} != expected_paths:
         fail(f"binary artifact list mismatch: {root}")
+    verify_members(package, root)
     regular = {
         member.name.removeprefix(f"{root}/")
         for member in package.getmembers()
@@ -126,8 +155,14 @@ def verify_binary(package: tarfile.TarFile, root: str, manifest: dict, component
     plink = next((artifact for artifact in artifacts if artifact["path"] == "bin/plink.exe"), None)
     if "windows" in manifest.get("target", "") and plink is None:
         fail(f"Windows package is missing Plink: {root}")
+    if plink is None and manifest.get("plink_sha256") is not None:
+        fail(f"non-Windows package must not declare Plink: {root}")
     if plink is not None and manifest.get("plink_sha256") != plink["sha256"]:
         fail(f"Plink checksum field mismatch: {root}")
+    if plink is not None:
+        trusted_sum = Path(__file__).parents[1] / "third_party/putty/windows-x86_64/plink.sha256"
+        if trusted_sum.is_file() and plink["sha256"] != trusted_sum.read_text().split()[0]:
+            fail(f"Plink does not match the trusted repository artifact: {root}")
 
 
 def verify_archive(archive: Path, expected_component: str | None, expected_version: str | None) -> tuple[str, str]:
@@ -150,7 +185,8 @@ def verify_archive(archive: Path, expected_component: str | None, expected_versi
         if manifest.get("schema") == "coglink.package/v2":
             verify_skill(package, root, manifest, component)
         else:
-            verify_binary(package, root, manifest, component)
+            target, environment = binary_metadata(archive)
+            verify_binary(package, root, manifest, component, target, environment)
     return component, version
 
 

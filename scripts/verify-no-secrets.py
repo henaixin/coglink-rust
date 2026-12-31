@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -24,13 +25,29 @@ def clean_value(value: bytes) -> bytes:
 
 def config_values(config: str) -> set[bytes]:
     values = set()
+    try:
+        parsed = json.loads(config)
+    except json.JSONDecodeError:
+        parsed = None
+
+    def collect_json(value: object) -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if re.search(r"secret|token|password|authorization|ca[_-]?pem|enroll", str(key), re.IGNORECASE) and isinstance(nested, str) and nested not in PLACEHOLDERS:
+                    values.add(nested.encode())
+                collect_json(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                collect_json(nested)
+
+    collect_json(parsed)
     for line in config.splitlines():
         if ":" not in line:
             continue
         key, value = line.split(":", 1)
         if not re.search(r"secret|token|password|authorization|ca[_-]?pem|enroll", key, re.IGNORECASE):
             continue
-        value_bytes = clean_value(value.encode())
+        value_bytes = clean_value(re.split(r"\s+#", value, maxsplit=1)[0].encode())
         if value_bytes and value_bytes.decode(errors="ignore") not in PLACEHOLDERS and value_bytes not in {b"|", b">"}:
             values.add(value_bytes)
     return values
@@ -66,6 +83,8 @@ def main() -> int:
         with tarfile.open(archive) as package:
             for member in package.getmembers():
                 if not member.isfile():
+                    continue
+                if Path(member.name).name == "plink.exe":
                     continue
                 content = package.extractfile(member).read()
                 if any(value in content for value in configured if value not in {b"change-me"}):

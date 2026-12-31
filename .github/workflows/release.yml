@@ -106,6 +106,7 @@ jobs:
           echo "RELEASE_VERSION=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' <<<"$result")" >> "$GITHUB_ENV"
       - name: Build binary component
         if: ${{ matrix.target != 'skill' }}
+        shell: bash
         run: cargo build --release --target "$RELEASE_TARGET" -p "coglink-$RELEASE_COMPONENT"
       - name: Stage Windows Plink
         if: ${{ contains(matrix.target, 'windows') }}
@@ -147,7 +148,7 @@ jobs:
           merge-multiple: true
       - name: Validate all component archives
         env:
-          RELEASE_TAG: ${{ github.ref_name || format('{0}-v{1}', inputs.component, inputs.version) }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || format('{0}-v{1}', inputs.component, inputs.version) }}
         run: |
           find dist -name '*.tar.gz' -type f -printf '%f\n' | sort | while read -r name; do
             (cd dist && sha256sum "$name")
@@ -156,5 +157,5 @@ jobs:
       - name: Publish validated component release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name || format('{0}-v{1}', inputs.component, inputs.version) }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || format('{0}-v{1}', inputs.component, inputs.version) }}
         run: gh release create "$RELEASE_TAG" dist/*.tar.gz dist/SHA-256SUMS --generate-notes

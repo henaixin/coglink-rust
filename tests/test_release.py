@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -95,3 +97,27 @@ def test_sensitive_json_keys_are_rejected(tmp_path: Path) -> None:
         check=False,
     )
     assert scan.returncode == 1
+
+
+def test_config_secret_values_support_json_and_inline_comments(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    archive = tmp_path / "release.tar.gz"
+    sums = tmp_path / "SHA-256SUMS"
+    content = root / "flow.txt"
+    content.write_text("SENTINEL_CONFIG", encoding="utf-8")
+    subprocess.run(["tar", "-czf", str(archive), "-C", str(tmp_path), "root"], check=True)
+    sums.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  release.tar.gz\n", encoding="utf-8")
+    scanner = [sys.executable, str(ROOT / "scripts" / "verify-no-secrets.py"), str(tmp_path)]
+    json_result = subprocess.run(
+        scanner,
+        check=False,
+        env={**os.environ, "CONFIG": '{"security":{"session_secret":"SENTINEL_CONFIG"}}'},
+    )
+    assert json_result.returncode == 1
+    inline_result = subprocess.run(
+        scanner,
+        check=False,
+        env={**os.environ, "CONFIG": "session_secret: SENTINEL_CONFIG # comment"},
+    )
+    assert inline_result.returncode == 1

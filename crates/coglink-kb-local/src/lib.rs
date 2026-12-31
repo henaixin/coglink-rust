@@ -178,6 +178,226 @@ pub struct LocalKnowledgeIndex {
     vector_weight: f64,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct SyncSnapshot {
+    version: String,
+    revision: i64,
+    documents: Vec<SyncDocument>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SyncDelta {
+    version: String,
+    from_revision: i64,
+    to_revision: i64,
+    changes: Vec<SyncDocument>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SyncDocument {
+    center_id: String,
+    title: Option<String>,
+    content: String,
+    service: Option<String>,
+    error_code: Option<String>,
+    version: Option<String>,
+    metadata: serde_json::Value,
+    revision: i64,
+    deleted: bool,
+    embedding: Option<Vec<f32>>,
+}
+
+#[derive(Debug)]
+pub enum SyncError {
+    Storage(rusqlite::Error),
+    Http(reqwest::Error),
+    InvalidPayload(String),
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(error) => write!(formatter, "knowledge sync storage error: {error}"),
+            Self::Http(error) => write!(formatter, "knowledge sync HTTP error: {error}"),
+            Self::InvalidPayload(error) => {
+                write!(formatter, "invalid knowledge sync payload: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<rusqlite::Error> for SyncError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<reqwest::Error> for SyncError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error)
+    }
+}
+
+pub struct KnowledgeSyncClient {
+    http: reqwest::Client,
+    endpoint: String,
+    batch_size: i64,
+    retries: usize,
+}
+
+impl KnowledgeSyncClient {
+    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(timeout)
+                .build()
+                .expect("valid knowledge sync HTTP client"),
+            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
+            batch_size: 1000,
+            retries: 2,
+        }
+    }
+
+    pub fn with_batch_size(mut self, batch_size: i64) -> Self {
+        self.batch_size = batch_size.max(1);
+        self
+    }
+
+    pub fn with_retries(mut self, retries: usize) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    pub async fn synchronize(&self, index: &mut LocalKnowledgeIndex) -> Result<(), SyncError> {
+        let current_revision = index.store.revision()?;
+        let current_version = index.store.version()?;
+        if current_revision == 0 || current_version.is_empty() {
+            self.apply_snapshot(index).await?;
+        }
+        loop {
+            let from_revision = index.store.revision()?;
+            let delta = self.fetch_delta(from_revision).await?;
+            validate_delta(&delta, from_revision)?;
+            for document in &delta.changes {
+                index.store.upsert(&to_stored_document(document))?;
+            }
+            if delta.to_revision == from_revision {
+                return Ok(());
+            }
+            index
+                .store
+                .set_sync_state(delta.to_revision, &delta.version)?;
+        }
+    }
+
+    async fn apply_snapshot(&self, index: &mut LocalKnowledgeIndex) -> Result<(), SyncError> {
+        let snapshot = self.fetch_snapshot().await?;
+        for document in &snapshot.documents {
+            index.store.upsert(&to_stored_document(document))?;
+        }
+        index
+            .store
+            .set_sync_state(snapshot.revision, &snapshot.version)?;
+        Ok(())
+    }
+
+    async fn fetch_snapshot(&self) -> Result<SyncSnapshot, SyncError> {
+        self.request_json("/sync/snapshot", &[]).await
+    }
+
+    async fn fetch_delta(&self, from_revision: i64) -> Result<SyncDelta, SyncError> {
+        let from = from_revision.to_string();
+        let limit = self.batch_size.to_string();
+        self.request_json(
+            "/sync/delta",
+            &[("from_revision", from.as_str()), ("limit", limit.as_str())],
+        )
+        .await
+    }
+
+    async fn request_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, SyncError> {
+        let url = format!("{}{}", self.endpoint, path);
+        let mut last_error = None;
+        for attempt in 0..=self.retries {
+            match self.http.get(&url).query(query).send().await {
+                Ok(response) => match response.error_for_status() {
+                    Ok(response) => match response.json::<T>().await {
+                        Ok(value) => return Ok(value),
+                        Err(error) => last_error = Some(SyncError::Http(error)),
+                    },
+                    Err(error) => last_error = Some(SyncError::Http(error)),
+                },
+                Err(error) => last_error = Some(SyncError::Http(error)),
+            }
+            if attempt < self.retries {
+                tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| SyncError::InvalidPayload("empty HTTP response".into())))
+    }
+}
+
+fn validate_delta(delta: &SyncDelta, current_revision: i64) -> Result<(), SyncError> {
+    if delta.version.is_empty()
+        || delta.from_revision != current_revision
+        || delta.to_revision < current_revision
+    {
+        return Err(SyncError::InvalidPayload(
+            "invalid delta range or version".into(),
+        ));
+    }
+    let mut expected = current_revision + 1;
+    for change in &delta.changes {
+        if change.revision != expected {
+            return Err(SyncError::InvalidPayload(format!(
+                "revision gap, expected {expected}, got {}",
+                change.revision
+            )));
+        }
+        expected += 1;
+    }
+    if delta.to_revision != current_revision && delta.to_revision != expected - 1 {
+        return Err(SyncError::InvalidPayload(
+            "delta cursor does not match changes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn to_stored_document(document: &SyncDocument) -> StoredDocument {
+    StoredDocument {
+        center_id: document.center_id.clone(),
+        title: document.title.clone(),
+        content: document.content.clone(),
+        service: document.service.clone(),
+        error_code: document.error_code.clone(),
+        version: document.version.clone(),
+        metadata: document.metadata.clone(),
+        title_tokens: document.title.as_deref().map(tokenize).unwrap_or_default(),
+        content_tokens: tokenize(&document.content),
+        service_tokens: document
+            .service
+            .as_deref()
+            .map(tokenize)
+            .unwrap_or_default(),
+        error_code_tokens: document
+            .error_code
+            .as_deref()
+            .map(tokenize)
+            .unwrap_or_default(),
+        revision: document.revision,
+        deleted: document.deleted,
+        origin: "center".into(),
+        embedding: document.embedding.clone(),
+    }
+}
+
 impl LocalKnowledgeIndex {
     pub fn open(
         path: impl AsRef<std::path::Path>,
@@ -448,5 +668,27 @@ mod tests {
         let results = index.search("local", Some(&[1.0, 0.0]), 1).unwrap();
         assert_eq!(results[0].origin, "local");
         assert_eq!(results[0].vector_distance, None);
+    }
+
+    #[test]
+    fn sync_delta_requires_contiguous_revisions() {
+        let delta = SyncDelta {
+            version: "site".into(),
+            from_revision: 2,
+            to_revision: 4,
+            changes: vec![SyncDocument {
+                center_id: "doc".into(),
+                title: None,
+                content: "content".into(),
+                service: None,
+                error_code: None,
+                version: None,
+                metadata: serde_json::json!({}),
+                revision: 4,
+                deleted: false,
+                embedding: None,
+            }],
+        };
+        assert!(validate_delta(&delta, 2).is_err());
     }
 }

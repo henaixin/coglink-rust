@@ -89,6 +89,7 @@ pub struct TokenizedDocument {
     pub error_code_tokens: String,
 }
 
+#[derive(Clone)]
 pub struct CenterKnowledge {
     storage: PgStorage,
     version: String,

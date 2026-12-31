@@ -892,9 +892,12 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "coglink-config",
+ "coglink-kb-center",
  "coglink-protocol",
+ "coglink-storage-pg",
  "serde",
  "serde_json",
+ "sqlx",
  "tokio",
 ]
 
@@ -905,6 +908,7 @@ dependencies = [
  "coglink-config",
  "coglink-kb-local",
  "coglink-protocol",
+ "tokio",
 ]
 
 [[package]]
@@ -954,6 +958,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -274,7 +274,7 @@ pub struct KnowledgeRepository<'a> {
 impl KnowledgeRepository<'_> {
     pub async fn snapshot(&self) -> Result<Vec<KnowledgeChunk>, sqlx::Error> {
         sqlx::query_as::<_, KnowledgeChunk>(
-            "SELECT * FROM knowledge.chunks WHERE deleted = FALSE ORDER BY revision, center_id",
+            "SELECT * FROM knowledge.chunks ORDER BY revision, center_id",
         )
         .fetch_all(self.pool)
         .await

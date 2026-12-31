@@ -129,7 +129,7 @@ impl SqliteKnowledgeStore {
             )
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .map_or(true, |dimension| {
+            .is_none_or(|dimension| {
                 connection
                     .query_row(
                         "SELECT sql FROM sqlite_master WHERE name = 'knowledge_vec'",

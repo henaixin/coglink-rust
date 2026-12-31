@@ -138,7 +138,7 @@ impl LocalKnowledgeIndex {
             .iter()
             .map(|hit| hit.rank)
             .fold(0.0_f64, f64::max);
-        let mut scores = BTreeMap::<String, (f64, f64)>::new();
+        let mut scores = BTreeMap::<String, (f64, f64, bool)>::new();
         for hit in keyword_hits {
             let Some(document) = self.store.get(&hit.center_id)? else {
                 continue;
@@ -155,6 +155,7 @@ impl LocalKnowledgeIndex {
                         0.0
                     },
                     0.0,
+                    false,
                 ),
             );
         }
@@ -167,13 +168,15 @@ impl LocalKnowledgeIndex {
                     continue;
                 }
                 let vector_score = cosine_similarity(query_embedding, &embedding);
-                scores.entry(id).or_insert((0.0, 0.0)).1 = vector_score;
+                let entry = scores.entry(id).or_insert((0.0, 0.0, false));
+                entry.1 = vector_score;
+                entry.2 = true;
             }
         }
         let divisor = self.keyword_weight + self.vector_weight;
         let mut results = scores
             .into_iter()
-            .filter_map(|(center_id, (keyword_score, vector_score))| {
+            .filter_map(|(center_id, (keyword_score, vector_score, has_vector))| {
                 let document = self.store.get(&center_id).ok()??;
                 let final_score = (self.keyword_weight * keyword_score
                     + self.vector_weight * vector_score)
@@ -190,7 +193,9 @@ impl LocalKnowledgeIndex {
                     score: final_score,
                     keyword_score,
                     vector_score,
-                    vector_distance: query_embedding.map(|_| 1.0 - vector_score),
+                    vector_distance: query_embedding
+                        .filter(|_| has_vector)
+                        .map(|_| 1.0 - vector_score),
                     final_score,
                 })
             })
@@ -308,5 +313,16 @@ mod tests {
                 actual: 3
             })
         ));
+    }
+
+    #[test]
+    fn local_documents_have_no_vector_distance() {
+        let mut index = LocalKnowledgeIndex::open_in_memory(0.6, 0.4).unwrap();
+        let mut local = document("local", vec![1.0, 0.0]);
+        local.origin = "local".into();
+        index.apply(&local).unwrap();
+        let results = index.search("local", Some(&[1.0, 0.0]), 1).unwrap();
+        assert_eq!(results[0].origin, "local");
+        assert_eq!(results[0].vector_distance, None);
     }
 }

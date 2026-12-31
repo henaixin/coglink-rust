@@ -20,6 +20,12 @@ pub struct KnowledgeDocument {
     pub revision: i64,
     pub deleted: bool,
     pub embedding: Option<Vec<f32>>,
+    #[serde(default)]
+    pub embedding_model: Option<String>,
+    #[serde(default)]
+    pub embedding_model_revision: Option<String>,
+    #[serde(default)]
+    pub vector_format: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,6 +93,9 @@ pub struct CenterKnowledge {
     storage: PgStorage,
     version: String,
     embedding_dimension: usize,
+    embedding_model: String,
+    embedding_model_revision: String,
+    vector_format: String,
 }
 
 impl CenterKnowledge {
@@ -95,6 +104,9 @@ impl CenterKnowledge {
             storage,
             version: version.into(),
             embedding_dimension: 1536,
+            embedding_model: "coglink-embedding".into(),
+            embedding_model_revision: "v1".into(),
+            vector_format: "f32le".into(),
         }
     }
     pub fn new_with_embedding_dimension(
@@ -102,11 +114,20 @@ impl CenterKnowledge {
         version: impl Into<String>,
         embedding_dimension: usize,
     ) -> Self {
-        Self {
-            storage,
-            version: version.into(),
-            embedding_dimension,
-        }
+        let mut center = Self::new(storage, version);
+        center.embedding_dimension = embedding_dimension;
+        center
+    }
+    pub fn with_embedding_config(
+        mut self,
+        model: impl Into<String>,
+        model_revision: impl Into<String>,
+        vector_format: impl Into<String>,
+    ) -> Self {
+        self.embedding_model = model.into();
+        self.embedding_model_revision = model_revision.into();
+        self.vector_format = vector_format.into();
+        self
     }
     pub async fn upsert(&self, document: &KnowledgeDocument) -> Result<(), sqlx::Error> {
         if let Some(embedding) = document.embedding.as_deref()
@@ -127,8 +148,56 @@ impl CenterKnowledge {
                 "embedding dimension must be positive".into(),
             ));
         }
+        if document.embedding.is_some() {
+            let fields = [
+                (
+                    "embedding_model",
+                    document.embedding_model.as_deref(),
+                    self.embedding_model.as_str(),
+                ),
+                (
+                    "embedding_model_revision",
+                    document.embedding_model_revision.as_deref(),
+                    self.embedding_model_revision.as_str(),
+                ),
+                (
+                    "vector_format",
+                    document.vector_format.as_deref(),
+                    self.vector_format.as_str(),
+                ),
+            ];
+            for (name, actual, expected) in fields {
+                if actual != Some(expected) {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "{name} mismatch: expected {expected}"
+                    )));
+                }
+            }
+        }
         let tokenized = document.tokenized();
         let embedding = document.embedding.as_deref().map(encode_f32);
+        let mut metadata = document.metadata.clone();
+        if document.embedding.is_some()
+            && let Some(object) = metadata.as_object_mut()
+        {
+            object.insert(
+                "embedding_model".into(),
+                Value::String(document.embedding_model.clone().unwrap_or_default()),
+            );
+            object.insert(
+                "embedding_model_revision".into(),
+                Value::String(
+                    document
+                        .embedding_model_revision
+                        .clone()
+                        .unwrap_or_default(),
+                ),
+            );
+            object.insert(
+                "vector_format".into(),
+                Value::String(document.vector_format.clone().unwrap_or_default()),
+            );
+        }
         let chunk = KnowledgeChunk {
             center_id: document.center_id.clone(),
             title: document.title.clone(),
@@ -136,7 +205,7 @@ impl CenterKnowledge {
             service: document.service.clone(),
             error_code: document.error_code.clone(),
             version: document.version.clone(),
-            metadata: document.metadata.clone(),
+            metadata,
             title_tokens: tokenized.title_tokens,
             content_tokens: tokenized.content_tokens,
             service_tokens: tokenized.service_tokens,
@@ -230,6 +299,7 @@ pub fn validate_delta(delta: &SyncDelta, current_revision: i64) -> Result<(), Sy
 }
 
 fn document_from_chunk(chunk: KnowledgeChunk) -> KnowledgeDocument {
+    let metadata = chunk.metadata.clone();
     KnowledgeDocument {
         center_id: chunk.center_id,
         title: chunk.title,
@@ -237,10 +307,25 @@ fn document_from_chunk(chunk: KnowledgeChunk) -> KnowledgeDocument {
         service: chunk.service,
         error_code: chunk.error_code,
         version: chunk.version,
-        metadata: chunk.metadata,
+        metadata,
         revision: chunk.revision,
         deleted: chunk.deleted,
         embedding: chunk.embedding.as_deref().map(decode_f32),
+        embedding_model: chunk
+            .metadata
+            .get("embedding_model")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        embedding_model_revision: chunk
+            .metadata
+            .get("embedding_model_revision")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        vector_format: chunk
+            .metadata
+            .get("vector_format")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 pub fn encode_f32(values: &[f32]) -> Vec<u8> {
@@ -275,6 +360,9 @@ mod tests {
             revision,
             deleted: false,
             embedding: Some(vec![1.0, 0.5]),
+            embedding_model: None,
+            embedding_model_revision: None,
+            vector_format: None,
         }
     }
     #[test]

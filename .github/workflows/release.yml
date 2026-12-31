@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic release version without the leading v
+        required: true
+        type: string
+      site:
+        description: GitHub Environment containing CONFIG, EDGE_ENROLL, and CA_CRT
+        required: true
+        type: environment
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: Package ${{ matrix.component }} / ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    environment: ${{ inputs.site || 'site' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: center
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - component: center
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+          - component: client
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - component: client
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - component: client
+            target: aarch64-apple-darwin
+            os: macos-14
+          - component: edge
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - component: edge
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+          - component: edge
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - component: edge
+            target: aarch64-apple-darwin
+            os: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux arm64 linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install --yes gcc-aarch64-linux-gnu
+      - name: Configure Linux arm64 linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
+      - name: Build release binaries
+        run: cargo build --workspace --release --target "${{ matrix.target }}"
+      - name: Render and package release
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CA_CRT: ${{ secrets.CA_CRT }}
+          REQUIRE_CONFIG: 1
+          GPUI_REVISION: ${{ github.sha }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          version="${{ inputs.version || github.ref_name }}"
+          version="${version#v}"
+          mkdir -p dist
+          scripts/package-release.sh "$version" "${{ matrix.target }}" "${{ inputs.site || 'site' }}" dist "${{ matrix.component }}"
+        shell: bash
+      - name: Assert release contains no secrets
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CA_CRT: ${{ secrets.CA_CRT }}
+        run: python3 scripts/verify-no-secrets.py dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.component }}-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+      - name: Validate release archives
+        run: |
+          test "$(find dist -name '*.tar.gz' -type f | wc -l)" -eq 9
+          find dist -name '*.tar.gz' -type f -printf '%f\n' | sort | while read -r name; do
+            (cd dist && sha256sum "$name")
+          done > dist/SHA-256SUMS
+          (cd dist && sha256sum -c SHA-256SUMS)
+          python3 scripts/verify-release.py dist
+      - name: Publish GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            TAG_NAME="v$INPUT_VERSION"
+          fi
+          gh release create "$TAG_NAME" dist/*.tar.gz dist/SHA-256SUMS --target "$GITHUB_SHA" --generate-notes

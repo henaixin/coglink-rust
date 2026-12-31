@@ -43,6 +43,7 @@ pub struct RemoteQueryEmbeddingClient {
     http: reqwest::Client,
     endpoint: String,
     model: String,
+    model_revision: String,
     dimensions: usize,
     timeout: Duration,
     cache: QueryEmbeddingCache,
@@ -60,10 +61,15 @@ impl RemoteQueryEmbeddingClient {
             http: reqwest::Client::new(),
             endpoint: endpoint.into(),
             model: model.into(),
+            model_revision: "v1".into(),
             dimensions,
             timeout,
             cache: QueryEmbeddingCache::new(ttl),
         }
+    }
+    pub fn with_model_revision(mut self, revision: impl Into<String>) -> Self {
+        self.model_revision = revision.into();
+        self
     }
     pub async fn embedding_or_none(&mut self, query: &str) -> Option<Vec<f32>> {
         if let Some((created, embedding)) = self.cache.entries.get(query)
@@ -89,7 +95,7 @@ impl RemoteQueryEmbeddingClient {
             .await
             .ok()?;
         if response.embedding_model != self.model
-            || response.embedding_model_revision != "v1"
+            || response.embedding_model_revision != self.model_revision
             || response.embedding_dim != self.dimensions
             || response.vector_format != "f32le"
         {

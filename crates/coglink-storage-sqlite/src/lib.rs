@@ -360,6 +360,8 @@ impl SqliteKnowledgeStore {
     }
     fn reset_fts_and_sync_state(&self) -> rusqlite::Result<()> {
         self.connection.execute("DELETE FROM knowledge_fts", [])?;
+        self.connection
+            .execute("UPDATE knowledge_documents SET revision = 0", [])?;
         self.connection.execute(
             "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
             [],
@@ -372,6 +374,12 @@ impl SqliteKnowledgeStore {
             [],
         )?;
         self.connection.execute("DELETE FROM knowledge_vec", [])?;
+        self.connection.execute_batch(
+            "UPDATE knowledge_meta SET value = 'coglink-embedding' WHERE key = 'model';
+             UPDATE knowledge_meta SET value = 'v1' WHERE key = 'model_revision';",
+        )?;
+        self.connection
+            .execute("UPDATE knowledge_documents SET revision = 0", [])?;
         self.connection.execute(
             "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
             [],
@@ -402,6 +410,26 @@ impl SqliteKnowledgeStore {
         self.connection.execute_batch(&format!(
             "CREATE VIRTUAL TABLE knowledge_vec USING vec0(embedding float[{dimension}], +center_id text)"
         ))?;
+        let incompatible_ids = {
+            let mut statement = self.connection.prepare(
+                "SELECT center_id, embedding FROM knowledge_documents WHERE embedding IS NOT NULL",
+            )?;
+            statement
+                .query_map([], |row| {
+                    let bytes: Vec<u8> = row.get(1)?;
+                    Ok((row.get::<_, String>(0)?, decode_f32(&bytes).len()))
+                })?
+                .filter_map(Result::ok)
+                .filter(|(_, length)| *length != dimension)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        for center_id in incompatible_ids {
+            self.connection.execute(
+                "UPDATE knowledge_documents SET embedding = NULL, embedding_sha256 = '' WHERE center_id = ?1",
+                params![center_id],
+            )?;
+        }
         let mut statement = self.connection.prepare(
             "SELECT center_id, embedding FROM knowledge_documents
              WHERE deleted = 0 AND origin = 'center' AND embedding IS NOT NULL",

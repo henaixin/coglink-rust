@@ -62,11 +62,13 @@ fn router(settings: EmbeddingSettings) -> Router {
 #[tokio::main]
 async fn main() {
     let config = RuntimeConfig::default();
-    let document = std::env::var("COGLINK_CONFIG")
-        .ok()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|yaml| ConfigDocument::from_yaml(&yaml).ok())
-        .unwrap_or_else(|| ConfigDocument::default_for(&config.environment));
+    let document = match std::env::var("COGLINK_CONFIG") {
+        Ok(path) => {
+            ConfigDocument::from_yaml(&std::fs::read_to_string(path).expect("read COGLINK_CONFIG"))
+                .expect("parse COGLINK_CONFIG")
+        }
+        Err(_) => ConfigDocument::default_for(&config.environment),
+    };
     let settings = EmbeddingSettings {
         model: document.center.knowledge.embedding_model.clone(),
         revision: document.center.knowledge.embedding_model_revision.clone(),

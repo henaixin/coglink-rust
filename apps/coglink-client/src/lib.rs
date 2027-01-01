@@ -983,17 +983,7 @@ impl ClientRuntime {
         let Some(action) = required_string(&arguments, "action") else {
             return invalid_params("action is required");
         };
-        if ![
-            "tcp_probe",
-            "exec",
-            "ssh_exec",
-            "http_request",
-            "crip_scan",
-            "crip_call",
-            "serial_exec",
-        ]
-        .contains(&action)
-        {
+        if action != "tcp_probe" {
             return invalid_params("unsupported action");
         }
         let Some(session_id) = self.active_conn_id.clone() else {
@@ -1178,7 +1168,7 @@ fn tool_definitions() -> Vec<Value> {
             "ljb_devices" => json!({"type":"object","properties":{"device_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"include_offline":{"type":"boolean"}},"additionalProperties":false}),
             "ljb_session" | "ljb_disconnect" => json!({"type":"object","properties":{"conn_id":{"type":"string"}},"additionalProperties":false}),
             "ljb_connect" => json!({"type":"object","properties":{"device_id":{"type":"string"},"password":{"type":"string"},"purpose":{"type":"string"}},"required":["device_id","password"],"additionalProperties":false}),
-            "ljb_call" => json!({"type":"object","properties":{"action":{"type":"string","enum":["tcp_probe","exec","ssh_exec","http_request","crip_scan","crip_call","serial_exec"]},"args":{"type":"object"},"request_id":{"type":"string"},"heartbeat_interval_ms":{"type":"integer"},"deadline_ms":{"type":"integer"},"stale_ttl_ms":{"type":"integer"}},"required":["action"],"additionalProperties":false}),
+            "ljb_call" => json!({"type":"object","properties":{"action":{"type":"string","enum":["tcp_probe"]},"args":{"type":"object"},"request_id":{"type":"string"},"heartbeat_interval_ms":{"type":"integer"},"deadline_ms":{"type":"integer"},"stale_ttl_ms":{"type":"integer"}},"required":["action"],"additionalProperties":false}),
             "sync_submit" => json!({"type":"object","properties":{"changes":{"type":"array"},"node_id":{"type":"string"},"base_version":{"type":"string"},"summary":{"type":"string"}},"required":["changes"],"additionalProperties":false}),
             "sync_download" => json!({"type":"object","properties":{"node_id":{"type":"string"},"version":{"type":"string"},"mode":{"type":"string","enum":["auto","full","delta"]},"discard_uncommitted":{"type":"boolean"},"discard_reason":{"type":"string"}},"additionalProperties":false}),
             "sync_list_submissions" => json!({"type":"object","properties":{"status":{"type":"string","enum":["pending","accepted","rejected","all"]},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"}},"additionalProperties":false}),

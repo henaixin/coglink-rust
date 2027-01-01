@@ -69,10 +69,17 @@ async fn websocket(
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> impl axum::response::IntoResponse {
-    upgrade.on_upgrade(move |socket| handle_websocket(socket, state, None))
+    upgrade.on_upgrade(move |socket| handle_websocket(socket, state, Some(WsRole::Client)))
 }
 
-async fn handle_websocket(socket: WebSocket, state: AppState, _expected_role: Option<WsRole>) {
+async fn edge_websocket(
+    upgrade: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl axum::response::IntoResponse {
+    upgrade.on_upgrade(move |socket| handle_websocket(socket, state, Some(WsRole::Edge)))
+}
+
+async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Option<WsRole>) {
     let (mut sink, mut stream) = socket.split();
     let (outgoing, mut messages) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -97,7 +104,8 @@ async fn handle_websocket(socket: WebSocket, state: AppState, _expected_role: Op
                 let Ok(request) = serde_json::from_value::<RegisterMessage>(value) else {
                     continue;
                 };
-                let authenticated = authenticate(&state, &request).await;
+                let authenticated =
+                    expected_role == Some(request.role) && authenticate(&state, &request).await;
                 let response = RegisteredMessage::new(
                     request.request_id,
                     authenticated,
@@ -181,18 +189,18 @@ async fn handle_websocket(socket: WebSocket, state: AppState, _expected_role: Op
                             .insert(request.conn_id, request.device_id);
                     }
                 } else if kind == "task" && role == Some(WsRole::Client) {
-                    let Ok(task) = serde_json::from_value::<TaskMessage>(value) else {
+                    let Ok(task) = serde_json::from_value::<TaskMessage>(value.clone()) else {
+                        let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":value.get("request_id"),"error":{"code":"E_INVALID_PARAMS","message":"invalid task frame","retryable":false}}).to_string().into()));
                         continue;
                     };
-                    let edge_id = state
-                        .hub
-                        .lock()
-                        .await
-                        .connections
-                        .get(&task.conn_id)
-                        .cloned();
+                    let (edge_id, edge) = {
+                        let hub = state.hub.lock().await;
+                        let edge_id = hub.connections.get(&task.conn_id).cloned();
+                        let edge = edge_id.as_ref().and_then(|id| hub.edges.get(id).cloned());
+                        (edge_id, edge)
+                    };
                     if let Some(edge_id) = edge_id
-                        && let Some(edge) = state.hub.lock().await.edges.get(&edge_id).cloned()
+                        && let Some(edge) = edge
                     {
                         state
                             .hub
@@ -207,10 +215,13 @@ async fn handle_websocket(socket: WebSocket, state: AppState, _expected_role: Op
                     let Ok(control) = serde_json::from_value::<ControlMessage>(value) else {
                         continue;
                     };
-                    if let Some((_, edge_id)) =
-                        state.hub.lock().await.tasks.get(&control.task_id).cloned()
-                        && let Some(edge) = state.hub.lock().await.edges.get(&edge_id).cloned()
-                    {
+                    let edge = {
+                        let hub = state.hub.lock().await;
+                        hub.tasks
+                            .get(&control.task_id)
+                            .and_then(|(_, edge_id)| hub.edges.get(edge_id).cloned())
+                    };
+                    if let Some(edge) = edge {
                         let _ = edge.send(Message::Text(
                             serde_json::to_string(&control).unwrap().into(),
                         ));
@@ -257,7 +268,7 @@ async fn valid_device(state: &AppState, device_id: &str, secret: &str) -> bool {
         return false;
     };
     let hash = hash_secret(secret);
-    sqlx::query_scalar::<_, bool>("SELECT enabled FROM forward.principal WHERE entity_id = $1 AND secret_hash = $2 AND role = 'edge'")
+    sqlx::query_scalar::<_, bool>("SELECT enabled FROM forward.principal WHERE entity_id = $1 AND (secret_hash = $2 OR metadata->>'local_password_hash' = $2) AND role = 'edge'")
         .bind(device_id).bind(hash).fetch_optional(storage.pool()).await.ok().flatten().unwrap_or(false)
 }
 
@@ -358,16 +369,18 @@ async fn enroll(
         ));
     }
     let device_secret = uuid::Uuid::new_v4().to_string();
+    let local_password = format!("{:06}", uuid::Uuid::new_v4().as_u128() % 1_000_000);
     let device_id = uuid::Uuid::new_v4().to_string();
     let Some(storage) = state.storage else {
         return Err(service_unavailable("storage is unavailable"));
     };
     let enroll_id = uuid::Uuid::new_v4().to_string();
-    let insert = sqlx::query("INSERT INTO forward.principal (principal_id, role, entity_id, device_code, name, secret_hash) VALUES ($1, 'edge', $2, $3, $3, $4)")
+    let insert = sqlx::query("INSERT INTO forward.principal (principal_id, role, entity_id, device_code, name, secret_hash, metadata) VALUES ($1, 'edge', $2, $3, $3, $4, $5)")
         .bind(&device_id)
         .bind(&device_id)
         .bind(&request.device_name)
         .bind(hash_secret(&device_secret))
+        .bind(json!({"local_password_hash": hash_secret(&local_password)}))
         .execute(storage.pool())
         .await;
     if let Err(error) = insert {
@@ -383,6 +396,7 @@ async fn enroll(
         "device_id": device_id,
         "device_code": request.device_name,
         "device_secret": device_secret,
+        "local_password": local_password,
         "enrolled_at": chrono::Utc::now().to_rfc3339(),
     })))
 }
@@ -526,7 +540,7 @@ fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/ws/v1/client", get(websocket))
-        .route("/ws/v1/edge", get(websocket))
+        .route("/ws/v1/edge", get(edge_websocket))
         .route("/api/v1/kb/query-embedding", post(query_embedding))
         .route("/api/v1/kb/sync/snapshot", get(snapshot).post(snapshot))
         .route("/api/v1/kb/sync/delta", get(delta).post(delta))

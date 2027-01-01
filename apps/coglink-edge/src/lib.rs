@@ -583,24 +583,77 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json:
         ));
     }
     let started = Instant::now();
-    let output = tokio::time::timeout(
-        Duration::from_millis(timeout_ms),
-        process.stdin(Stdio::null()).output(),
+    let mut child = process
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?;
+    let stdout_pipe = child.stdout.take().expect("stdout pipe is configured");
+    let stderr_pipe = child.stderr.take().expect("stderr pipe is configured");
+    let stdout_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let mut reader = stdout_pipe;
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut bytes)
+            .await
+            .map(|_| bytes)
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let mut reader = stderr_pipe;
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut bytes)
+            .await
+            .map(|_| bytes)
+    });
+    let child_id = child.id();
+    let status = match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+        Ok(result) => result.map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            #[cfg(unix)]
+            if let Some(child_id) = child_id {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{child_id}")])
+                    .status();
+            }
+            let stdout = stdout_task
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new()))
+                .unwrap_or_default();
+            let stderr = stderr_task
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new()))
+                .unwrap_or_default();
+            let (stdout, stdout_truncated) = truncate_output(&stdout);
+            let (stderr, stderr_truncated) = truncate_output(&stderr);
+            return Err(TaskError::TimedOutWithData {
+                timeout_ms,
+                data: serde_json::json!({
+                    "exit_code": null,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "stdout_truncated": stdout_truncated,
+                    "stderr_truncated": stderr_truncated,
+                    "duration_ms": started.elapsed().as_millis(),
+                    "timed_out": true,
+                    "timeout_ms": timeout_ms
+                }),
+            });
+        }
+    };
+    let stdout = stdout_task
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()))
+        .unwrap_or_default();
+    let stderr = stderr_task
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()))
+        .unwrap_or_default();
+    let (stdout, stdout_truncated) = truncate_output(&stdout);
+    let (stderr, stderr_truncated) = truncate_output(&stderr);
+    Ok(
+        serde_json::json!({"exit_code": status.code(), "stdout": stdout, "stderr": stderr, "stdout_truncated": stdout_truncated, "stderr_truncated": stderr_truncated, "duration_ms": started.elapsed().as_millis(), "timed_out": false}),
     )
-    .await
-    .map_err(|_| TaskError::TimedOutWith(timeout_ms))?
-    .map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?;
-    let (stdout, stdout_truncated) = truncate_output(&output.stdout);
-    let (stderr, stderr_truncated) = truncate_output(&output.stderr);
-    Ok(serde_json::json!({
-        "exit_code": output.status.code(),
-        "stdout": stdout,
-        "stderr": stderr,
-        "stdout_truncated": stdout_truncated,
-        "stderr_truncated": stderr_truncated,
-        "duration_ms": started.elapsed().as_millis(),
-        "timed_out": false
-    }))
 }
 
 fn truncate_output(bytes: &[u8]) -> (String, bool) {

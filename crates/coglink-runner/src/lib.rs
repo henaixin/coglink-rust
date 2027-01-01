@@ -56,6 +56,10 @@ pub enum TaskEvent {
     FinishedWithTimeout {
         timeout_ms: u64,
     },
+    FinishedWithTimeoutData {
+        timeout_ms: u64,
+        data: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +73,10 @@ pub enum TaskError {
     Cancelled,
     TimedOut,
     TimedOutWith(u64),
+    TimedOutWithData {
+        timeout_ms: u64,
+        data: serde_json::Value,
+    },
     InvalidParams(String),
     Succeeded(serde_json::Value),
     Failed(String),
@@ -290,6 +298,9 @@ async fn run_item(mut item: WorkItem) {
         Ok(Some(Ok(Err(TaskError::TimedOutWith(timeout_ms))))) => {
             TaskEvent::FinishedWithTimeout { timeout_ms }
         }
+        Ok(Some(Ok(Err(TaskError::TimedOutWithData { timeout_ms, data })))) => {
+            TaskEvent::FinishedWithTimeoutData { timeout_ms, data }
+        }
         Ok(Some(Ok(Err(TaskError::Failed(message))))) => TaskEvent::FinishedWithError {
             outcome: TaskOutcome::Failed,
             message,
@@ -373,6 +384,12 @@ pub fn task_result_from_event(
         TaskEvent::FinishedWithTimeout { timeout_ms } => {
             Some(result_for_timeout(request_id, task_id.into(), timeout_ms))
         }
+        TaskEvent::FinishedWithTimeoutData { timeout_ms, data } => Some(result_for_timeout_data(
+            request_id,
+            task_id.into(),
+            timeout_ms,
+            data,
+        )),
         TaskEvent::Progress { .. } | TaskEvent::Heartbeat { .. } => None,
     }
 }
@@ -396,7 +413,8 @@ pub fn progress_message_from_event(
         TaskEvent::Finished { .. }
         | TaskEvent::FinishedWithError { .. }
         | TaskEvent::FinishedWithData { .. }
-        | TaskEvent::FinishedWithTimeout { .. } => None,
+        | TaskEvent::FinishedWithTimeout { .. }
+        | TaskEvent::FinishedWithTimeoutData { .. } => None,
     }
 }
 
@@ -454,6 +472,9 @@ pub fn result_for_task_error(
         TaskError::TimedOutWith(timeout_ms) => {
             return result_for_timeout(request_id, task_id.into(), timeout_ms);
         }
+        TaskError::TimedOutWithData { timeout_ms, data } => {
+            return result_for_timeout_data(request_id, task_id.into(), timeout_ms, data);
+        }
         TaskError::InvalidParams(message) => {
             (TaskOutcome::NotExecuted, ErrorCode::EInvalidParams, message)
         }
@@ -488,6 +509,29 @@ fn result_for_timeout(request_id: String, task_id: String, timeout_ms: u64) -> R
     .with_details(serde_json::json!({"timed_out": true, "timeout_ms": timeout_ms}))
     .expect("timeout details are an object");
     ResultMessage::new(request_id, task_id, TaskOutcome::Failed, None, Some(error))
+}
+
+fn result_for_timeout_data(
+    request_id: String,
+    task_id: String,
+    timeout_ms: u64,
+    data: serde_json::Value,
+) -> ResultMessage {
+    let error = ErrorObject::new(
+        ErrorCode::ETaskFailed,
+        "task timed out",
+        ErrorSource::EdgeAgent,
+        request_id.clone(),
+    )
+    .with_details(serde_json::json!({"timed_out": true, "timeout_ms": timeout_ms}))
+    .expect("timeout details are an object");
+    ResultMessage::new(
+        request_id,
+        task_id,
+        TaskOutcome::Failed,
+        Some(data),
+        Some(error),
+    )
 }
 
 #[cfg(test)]

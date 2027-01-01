@@ -34,16 +34,26 @@ impl ClientRuntimeConfig {
     pub fn from_path_or_environment(path: Option<String>) -> Result<Self, String> {
         let environment = std::env::var("COGLINK_ENV").unwrap_or_else(|_| "site".into());
         let path = path.or_else(|| std::env::var("COGLINK_CONFIG").ok());
-        let document = match path {
-            Some(path) => ConfigDocument::from_yaml(
-                &std::fs::read_to_string(path).map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?,
-            None => ConfigDocument::default_for(&environment),
+        let (client, center) = match path {
+            Some(path) => {
+                let yaml = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+                match ConfigDocument::from_yaml(&yaml) {
+                    Ok(document) => (document.client, document.center),
+                    Err(document_error) => {
+                        let client = serde_yaml::from_str::<ClientConfig>(&yaml)
+                            .map_err(|_| document_error.to_string())?;
+                        (client, ConfigDocument::default_for(&environment).center)
+                    }
+                }
+            }
+            None => {
+                let document = ConfigDocument::default_for(&environment);
+                (document.client, document.center)
+            }
         };
         Ok(Self {
-            client: document.client,
-            center: document.center,
+            client,
+            center,
             client_id: std::env::var("COGLINK_CLIENT_ID").unwrap_or_default(),
             client_secret: std::env::var("COGLINK_CLIENT_SECRET").unwrap_or_default(),
         })

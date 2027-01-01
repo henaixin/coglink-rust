@@ -507,6 +507,18 @@ impl ClientRuntime {
         if bytes.len() > 20 * 1024 * 1024 {
             return error_result(ErrorCode::EPayloadTooLarge, "source exceeds 20 MiB");
         }
+        if extension == "pdf"
+            && let Ok(output) = std::process::Command::new("pdftotext")
+                .args(["-layout", path.to_string_lossy().as_ref(), "-"])
+                .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !text.trim().is_empty() {
+                let truncated = text.len() > 64 * 1024;
+                return json!({"text": text.chars().take(64 * 1024).collect::<String>(), "source_type": "pdf", "bytes": bytes.len(), "truncated": truncated});
+            }
+        }
         let content = if extension == "pdf" {
             extract_pdf_text(&bytes)
         } else if extension == "docx" || extension == "pptx" {

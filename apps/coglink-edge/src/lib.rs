@@ -654,9 +654,23 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
         .unwrap_or(30_000)
         .min(600_000);
     let started = Instant::now();
-    let mut ssh_process = tokio::process::Command::new(
-        std::env::var("COGLINK_SSH_BIN").unwrap_or_else(|_| "ssh".into()),
-    );
+    let password = params
+        .get("password")
+        .or_else(|| params.get("auth").and_then(|auth| auth.get("password")))
+        .and_then(serde_json::Value::as_str);
+    let ssh_binary = std::env::var("COGLINK_SSH_BIN").unwrap_or_else(|_| "ssh".into());
+    let mut ssh_process = if password.is_some() {
+        let mut process = tokio::process::Command::new(
+            std::env::var("COGLINK_SSHPASS_BIN").unwrap_or_else(|_| "sshpass".into()),
+        );
+        process.args(["-e", &ssh_binary]);
+        if let Some(password) = password {
+            process.env("SSHPASS", password);
+        }
+        process
+    } else {
+        tokio::process::Command::new(ssh_binary)
+    };
     ssh_process
         .args([
             "-o",
@@ -677,7 +691,7 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
         "stderr": String::from_utf8_lossy(&output.stderr),
         "duration_ms": started.elapsed().as_millis(),
         "timed_out": false,
-        "details": {"engine": "openssh", "password_channel": {"kind": "none"}}
+        "details": {"engine": "openssh", "password_channel": {"kind": if password.is_some() { "sshpass" } else { "none" }}}
     }))
 }
 
@@ -718,7 +732,11 @@ async fn execute_http_request(
     let path = params
         .get("path")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("/");
+        .unwrap_or(if action == "crip_scan" {
+            "/api/routes"
+        } else {
+            "/"
+        });
     let derived_url = base_url.map(|base| {
         format!(
             "{}{}",
@@ -753,6 +771,36 @@ async fn execute_http_request(
     let mut request = client
         .request(method, url)
         .timeout(Duration::from_millis(timeout_ms));
+    if matches!(action, "crip_scan" | "crip_call") {
+        if let Some(token) = params.get("user_token").and_then(serde_json::Value::as_str) {
+            request = request.bearer_auth(token);
+        } else if params.get("op").and_then(serde_json::Value::as_str) == Some("login") {
+            request = request.json(&serde_json::json!({
+                "username": params["username"],
+                "password": params["password"]
+            }));
+        } else {
+            let login_url = format!("{}/login", base_url.unwrap().trim_end_matches('/'));
+            let login = client
+                .post(login_url)
+                .timeout(Duration::from_millis(timeout_ms))
+                .json(&serde_json::json!({
+                    "username": params["username"],
+                    "password": params["password"]
+                }))
+                .send()
+                .await
+                .map_err(|error| TaskError::Failed(format!("{action} login failed: {error}")))?;
+            let login_body: serde_json::Value = login.json().await.unwrap_or_default();
+            if let Some(token) = login_body
+                .get("user_token")
+                .or_else(|| login_body.get("token"))
+                .and_then(serde_json::Value::as_str)
+            {
+                request = request.bearer_auth(token);
+            }
+        }
+    }
     if let Some(headers) = params.get("headers").and_then(serde_json::Value::as_object) {
         for (name, value) in headers {
             let value = value

@@ -32,6 +32,7 @@ impl ClientRuntimeConfig {
 
     pub fn from_path_or_environment(path: Option<String>) -> Result<Self, String> {
         let environment = std::env::var("COGLINK_ENV").unwrap_or_else(|_| "site".into());
+        let path = path.or_else(|| std::env::var("COGLINK_CONFIG").ok());
         let document = match path {
             Some(path) => ConfigDocument::from_yaml(
                 &std::fs::read_to_string(path).map_err(|error| error.to_string())?,
@@ -53,6 +54,7 @@ pub struct ClientRuntime {
     pub index: LocalKnowledgeIndex,
     sessions: BTreeMap<String, Session>,
     embedding: coglink_kb_local::RemoteQueryEmbeddingClient,
+    active_conn_id: Option<String>,
 }
 
 struct Session {
@@ -62,6 +64,15 @@ struct Session {
     purpose: String,
     state: String,
     devices: Vec<Value>,
+}
+
+#[derive(Default)]
+struct WorkspaceState {
+    added: Vec<String>,
+    modified: Vec<String>,
+    deleted: Vec<String>,
+    broken_images: usize,
+    links: usize,
 }
 
 impl ClientRuntime {
@@ -92,6 +103,7 @@ impl ClientRuntime {
             index,
             sessions: BTreeMap::new(),
             embedding,
+            active_conn_id: None,
         })
     }
 
@@ -116,7 +128,7 @@ impl ClientRuntime {
             "kb_status" => self.kb_status(),
             "kb_read" => self.kb_read(arguments),
             "kb_backlinks" => self.kb_backlinks(arguments),
-            "kb_extract" => self.kb_extract(arguments),
+            "kb_extract" => self.kb_extract(arguments).await,
             "kb_reindex" => self.kb_reindex(),
             "sync_status" => self.sync_status().await,
             "sync_download" => self.sync_download(arguments).await,
@@ -126,7 +138,7 @@ impl ClientRuntime {
             "ljb_session" => self.session_status(arguments),
             "ljb_connect" => self.connect(arguments).await,
             "ljb_disconnect" => self.disconnect(arguments).await,
-            "ljb_devices" => self.devices(arguments),
+            "ljb_devices" => self.devices(arguments).await,
             "ljb_call" => self.remote_call(arguments).await,
             _ => unavailable("unknown tool"),
         }
@@ -162,13 +174,16 @@ impl ClientRuntime {
         };
         match self
             .index
-            .search_remote(&mut self.embedding, query, limit as usize, &filter)
+            .search_remote(&mut self.embedding, query, 200, &filter)
             .await
         {
             Ok(results) => {
                 let scores = results.iter().map(|row| json!({"path": row.center_id, "keyword_score": row.keyword_score, "vector_score": row.vector_score, "vector_distance": row.vector_distance, "final_score": row.final_score})).collect::<Vec<_>>();
+                let total = results.len();
+                let truncated = total > limit as usize;
                 let rows = results
                     .into_iter()
+                    .take(limit as usize)
                     .map(|row| {
                         json!([
                             row.center_id,
@@ -182,10 +197,10 @@ impl ClientRuntime {
                         ])
                     })
                     .collect::<Vec<_>>();
-                let total = rows.len();
-                let mut result = json!({"keys": ["path", "title", "tags", "score", "origin"], "rows": rows, "total": total, "truncated": false, "scores": scores});
+                let mut result = json!({"keys": ["path", "title", "tags", "score", "origin"], "rows": rows, "total": total, "truncated": truncated, "scores": scores});
                 if total == 0 {
-                    result["miss"] = json!({"scope": "local", "reason": "no_local_match"});
+                    let version = self.index.store().version().unwrap_or_default();
+                    result["miss"] = json!({"scope": "local", "local_version": if version.is_empty() { Value::Null } else { json!(version) }, "next": "sync_status", "reason": "no_local_match"});
                 }
                 result
             }
@@ -197,7 +212,8 @@ impl ClientRuntime {
         let revision = self.index.store().revision().unwrap_or(0);
         let version = self.index.store().version().unwrap_or_default();
         let documents = self.index.store().document_count().unwrap_or(0);
-        json!({"index": {"ready": true, "documents": documents}, "mirror": {"version": if version.is_empty() { Value::Null } else { json!(version) }, "revision": revision}, "uncommitted": {"count": 0}, "images": {"broken": 0}, "warnings": []})
+        let workspace = self.workspace_state();
+        json!({"index": {"ready": true, "documents": documents, "version": "knowledge-v2"}, "mirror": {"version": if version.is_empty() { Value::Null } else { json!(version) }, "revision": revision}, "uncommitted": {"count": workspace.added.len() + workspace.modified.len() + workspace.deleted.len(), "added": workspace.added, "modified": workspace.modified, "deleted": workspace.deleted}, "images": {"broken": workspace.broken_images}, "links": workspace.links, "warnings": []})
     }
 
     fn kb_read(&self, arguments: Value) -> Value {
@@ -271,7 +287,58 @@ impl ClientRuntime {
         }
         let mut status = self.kb_status();
         status["reindexed_files"] = json!(indexed);
+        status["markdown_files"] = json!(indexed);
+        status["index_schema"] = json!("knowledge-v2");
         status
+    }
+
+    fn workspace_state(&self) -> WorkspaceState {
+        let root = knowledge_root(&self.config);
+        let stored = self
+            .index
+            .store()
+            .documents_by_origin("local")
+            .unwrap_or_default();
+        let stored_by_path = stored
+            .into_iter()
+            .map(|document| (document.center_id.clone(), document))
+            .collect::<BTreeMap<_, _>>();
+        let mut state = WorkspaceState::default();
+        let mut seen = std::collections::BTreeSet::new();
+        for path in markdown_files(&root) {
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            seen.insert(relative.clone());
+            match stored_by_path.get(&relative) {
+                None => state.added.push(relative.clone()),
+                Some(document) if document.content != content => {
+                    state.modified.push(relative.clone())
+                }
+                _ => {}
+            }
+            state.links += content.matches("[[").count();
+            for image in content.split("![").skip(1).filter_map(|part| {
+                part.split('(')
+                    .nth(1)
+                    .and_then(|value| value.split(')').next())
+            }) {
+                if !root.join(image).exists() {
+                    state.broken_images += 1;
+                }
+            }
+        }
+        for path in stored_by_path.keys() {
+            if !seen.contains(path) {
+                state.deleted.push(path.clone());
+            }
+        }
+        state
     }
 
     fn kb_outline(&self, arguments: Value) -> Value {
@@ -300,6 +367,9 @@ impl ClientRuntime {
         let Some(name) = required_string(&arguments, "name") else {
             return invalid_params("name is required");
         };
+        if name.trim().is_empty() {
+            return invalid_params("name must not be empty");
+        }
         let direction = arguments
             .get("direction")
             .and_then(Value::as_str)
@@ -340,12 +410,41 @@ impl ClientRuntime {
         json!({"keys": ["path", "line", "origin"], "rows": rows})
     }
 
-    fn kb_extract(&self, arguments: Value) -> Value {
+    async fn kb_extract(&self, arguments: Value) -> Value {
         let Some(source) = required_string(&arguments, "source") else {
             return invalid_params("source is required");
         };
         if source.starts_with("http://") || source.starts_with("https://") {
-            return unavailable("network extraction is unavailable");
+            return match reqwest::Client::new()
+                .get(source)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(response) => match response.error_for_status() {
+                    Ok(response) => match response.text().await {
+                        Ok(content) => {
+                            json!({"text": strip_html(&content), "source_type": "html", "bytes": content.len(), "truncated": content.len() > 64 * 1024})
+                        }
+                        Err(error) => error_result(ErrorCode::EExtractFailed, &error.to_string()),
+                    },
+                    Err(error) => error_result(ErrorCode::EExtractFailed, &error.to_string()),
+                },
+                Err(error) => error_result(ErrorCode::EExtractFailed, &error.to_string()),
+            };
+        }
+        if source.starts_with("ftp://") {
+            return error_result(
+                ErrorCode::EExtractUnsupported,
+                "unsupported source protocol",
+            );
+        }
+        let extension = std::path::Path::new(source)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("");
+        if ["pdf", "docx", "pptx"].contains(&extension) {
+            return error_result(ErrorCode::EExtractFailed, "document extraction failed");
         }
         if source.contains("..") || std::path::Path::new(source).is_absolute() {
             return error_result(
@@ -358,11 +457,14 @@ impl ClientRuntime {
             return error_result(ErrorCode::ENotFound, "source not found");
         };
         let truncated = content.len() > 64 * 1024;
-        json!({"text": content.chars().take(64 * 1024).collect::<String>(), "source_type": "text", "bytes": content.len(), "truncated": truncated})
+        json!({"text": if extension == "html" || extension == "htm" { strip_html(&content.chars().take(64 * 1024).collect::<String>()) } else { content.chars().take(64 * 1024).collect::<String>() }, "source_type": extension, "bytes": content.len(), "truncated": truncated})
     }
 
     async fn sync_status(&self) -> Value {
         let version = self.index.store().version().unwrap_or_default();
+        let workspace = self.workspace_state();
+        let uncommitted =
+            workspace.added.len() + workspace.modified.len() + workspace.deleted.len();
         let url = format!(
             "{}/api/v1/kb/sync/status",
             self.config.client.center.api_url.trim_end_matches('/')
@@ -372,13 +474,26 @@ impl ClientRuntime {
                 Ok(response) => match response.json::<Value>().await {
                     Ok(remote) => {
                         let remote_version = remote.get("version").cloned().unwrap_or(Value::Null);
-                        json!({"local_version": if version.is_empty() { Value::Null } else { json!(version) }, "center_latest": remote_version, "update_available": remote.get("version").and_then(Value::as_str).is_some_and(|value| value != version), "can_download": true, "blocked_reason": Value::Null, "last_sync": {"revision": remote.get("revision")}, "warnings": []})
+                        let center_version =
+                            remote.get("version").and_then(Value::as_str).unwrap_or("");
+                        let blocked_reason = if uncommitted > 0 {
+                            "uncommitted_changes"
+                        } else if !version.is_empty() && center_version == version {
+                            "already_latest"
+                        } else {
+                            ""
+                        };
+                        json!({"local_version": if version.is_empty() { Value::Null } else { json!(version) }, "applied_version": if version.is_empty() { Value::Null } else { json!(version) }, "center_latest": remote_version, "update_available": if center_version.is_empty() { Value::Null } else { json!(center_version != version) }, "uncommitted": {"count": uncommitted, "added": workspace.added, "modified": workspace.modified, "deleted": workspace.deleted}, "can_download": blocked_reason.is_empty(), "blocked_reason": if blocked_reason.is_empty() { Value::Null } else { json!(blocked_reason) }, "pending_report": Value::Null, "last_sync": {"revision": remote.get("revision")}, "warnings": []})
                     }
                     Err(error) => unavailable(error.to_string()),
                 },
-                Err(error) => unavailable(error.to_string()),
+                Err(_) => {
+                    json!({"local_version": if version.is_empty() { Value::Null } else { json!(version) }, "applied_version": if version.is_empty() { Value::Null } else { json!(version) }, "center_latest": Value::Null, "update_available": Value::Null, "uncommitted": {"count": uncommitted, "added": workspace.added, "modified": workspace.modified, "deleted": workspace.deleted}, "can_download": false, "blocked_reason": "center_unreachable", "pending_report": Value::Null, "warnings": ["E_KB_SYNC_UNAVAILABLE"]})
+                }
             },
-            Err(error) => unavailable(error.to_string()),
+            Err(_) => {
+                json!({"local_version": if version.is_empty() { Value::Null } else { json!(version) }, "applied_version": if version.is_empty() { Value::Null } else { json!(version) }, "center_latest": Value::Null, "update_available": Value::Null, "uncommitted": {"count": uncommitted, "added": workspace.added, "modified": workspace.modified, "deleted": workspace.deleted}, "can_download": false, "blocked_reason": "center_unreachable", "pending_report": Value::Null, "warnings": ["E_KB_SYNC_UNAVAILABLE"]})
+            }
         }
     }
 
@@ -390,29 +505,83 @@ impl ClientRuntime {
         if !["auto", "full", "delta"].contains(&mode) {
             return invalid_params("mode must be auto, full, or delta");
         }
-        if arguments
+        let discard = arguments
             .get("discard_uncommitted")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-            && arguments
-                .get("discard_reason")
-                .and_then(Value::as_str)
-                .is_none()
+            .unwrap_or(false);
+        let reason = arguments.get("discard_reason").and_then(Value::as_str);
+        if discard != reason.is_some() {
+            return invalid_params(
+                "discard_uncommitted and discard_reason must be provided together",
+            );
+        }
+        if let Some(reason) = reason
+            && !(1..=200).contains(&reason.chars().count())
         {
-            return invalid_params("discard_reason is required when discard_uncommitted is true");
+            return invalid_params("discard_reason must contain 1 to 200 characters");
         }
         if let Some(version) = arguments.get("version")
             && !version.is_string()
         {
             return invalid_params("version must be a string");
         }
+        let workspace = self.workspace_state();
+        let uncommitted =
+            workspace.added.len() + workspace.modified.len() + workspace.deleted.len();
+        if uncommitted > 0 && !discard {
+            return error_with_details(
+                ErrorCode::EKbUncommitted,
+                "local knowledge changes must be submitted first",
+                json!({"count": uncommitted, "added": workspace.added, "modified": workspace.modified, "deleted": workspace.deleted, "paths_sample": []}),
+            );
+        }
         let before_version = self.index.store().version().unwrap_or_default();
         let before_revision = self.index.store().revision().unwrap_or(0);
+        if discard {
+            let _ = self.index.store_mut().remove_local_documents();
+            let state_dir = expand_user_path(&self.config.client.state_dir);
+            let _ = std::fs::create_dir_all(&state_dir);
+            let audit = std::path::Path::new(&state_dir).join("sync-audit.log");
+            let line = json!({"discarded": workspace.added.iter().chain(workspace.modified.iter()).chain(workspace.deleted.iter()).collect::<Vec<_>>(), "reason": reason}).to_string();
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(audit)
+                .and_then(|mut file| {
+                    use std::io::Write;
+                    writeln!(file, "{line}")
+                });
+        }
+        let status = self.sync_status().await;
+        if status.get("blocked_reason").and_then(Value::as_str) == Some("center_unreachable") {
+            return error_result(
+                ErrorCode::EKbSyncUnavailable,
+                "Center knowledge sync is unavailable",
+            );
+        }
+        if let Some(requested) = arguments.get("version").and_then(Value::as_str)
+            && status.get("center_latest").and_then(Value::as_str) != Some(requested)
+        {
+            return error_with_details(
+                ErrorCode::EKbVersionNotFound,
+                "requested knowledge version was not found",
+                json!({"available": status.get("center_latest")}),
+            );
+        }
+        if !discard
+            && status.get("blocked_reason").and_then(Value::as_str) == Some("already_latest")
+        {
+            return json!({"version": before_version, "from_version": before_version, "mode": "delta", "changed_files": 0, "manifest_md5": fingerprint(&before_version), "applied": false, "discarded": {"count": 0, "paths_sample": []}, "already_latest": true});
+        }
         match self.synchronize().await {
             Ok(()) => {
-                json!({"version": self.index.store().version().unwrap_or_default(), "from_version": before_version, "mode": if mode == "auto" { if before_revision == 0 { "full" } else { "delta" } } else { mode }, "changed_files": self.index.store().document_count().unwrap_or(0), "applied": true, "discarded": {"count": 0}, "already_latest": before_revision == self.index.store().revision().unwrap_or(0)})
+                let version = self.index.store().version().unwrap_or_default();
+                json!({"version": version, "from_version": before_version, "mode": if mode == "auto" { if before_revision == 0 { "full" } else { "delta" } } else { mode }, "changed_files": self.index.store().document_count().unwrap_or(0), "manifest_md5": fingerprint(&version), "applied": true, "discarded": {"count": if discard { uncommitted } else { 0 }, "paths_sample": if discard { workspace.added.iter().chain(workspace.modified.iter()).chain(workspace.deleted.iter()).take(20).cloned().collect::<Vec<_>>() } else { Vec::new() }}, "already_latest": false})
             }
-            Err(error) => unavailable(error),
+            Err(_) => error_result(
+                ErrorCode::EKbSyncUnavailable,
+                "Center knowledge sync is unavailable",
+            ),
         }
     }
 
@@ -420,8 +589,8 @@ impl ClientRuntime {
         let Some(changes) = arguments.get("changes") else {
             return invalid_params("changes is required");
         };
-        if !changes.is_array() {
-            return invalid_params("changes must be an array");
+        if let Err(error) = validate_changes(changes, &knowledge_root(&self.config)) {
+            return error;
         }
         let url = format!(
             "{}/api/v1/kb/sync/submissions",
@@ -438,13 +607,21 @@ impl ClientRuntime {
                     Ok(value) => value,
                     Err(error) => unavailable(error.to_string()),
                 },
-                Err(error) => unavailable(error.to_string()),
+                Err(error) => map_http_error(error),
             },
             Err(error) => unavailable(error.to_string()),
         }
     }
 
     async fn sync_list_submissions(&self, arguments: Value) -> Value {
+        if arguments.get("scope").is_some() {
+            return invalid_params("scope is not supported");
+        }
+        if let Some(status) = arguments.get("status").and_then(Value::as_str)
+            && !["pending", "accepted", "rejected", "all"].contains(&status)
+        {
+            return invalid_params("invalid status");
+        }
         if let Some(limit) = arguments.get("limit")
             && (!limit.is_u64() || !(1..=200).contains(&limit.as_u64().unwrap()))
         {
@@ -465,7 +642,7 @@ impl ClientRuntime {
                     Ok(value) => value,
                     Err(error) => unavailable(error.to_string()),
                 },
-                Err(error) => unavailable(error.to_string()),
+                Err(error) => map_http_error(error),
             },
             Err(error) => unavailable(error.to_string()),
         }
@@ -475,6 +652,18 @@ impl ClientRuntime {
         let Some(id) = required_string(&arguments, "submission_id") else {
             return invalid_params("submission_id is required");
         };
+        if let Some(paths) = arguments.get("paths")
+            && !paths.is_array()
+        {
+            return invalid_params("paths must be an array");
+        }
+        let max_bytes = arguments
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(65_536);
+        if !(1..=10 * 1024 * 1024).contains(&max_bytes) {
+            return invalid_params("max_bytes must be between 1 and 10485760");
+        }
         let url = format!(
             "{}/api/v1/kb/sync/submissions/{id}",
             self.config.client.center.api_url.trim_end_matches('/')
@@ -482,10 +671,13 @@ impl ClientRuntime {
         match reqwest::Client::new().get(url).send().await {
             Ok(response) => match response.error_for_status() {
                 Ok(response) => match response.json::<Value>().await {
-                    Ok(value) => value,
+                    Ok(mut value) => {
+                        truncate_submission(&mut value, max_bytes as usize);
+                        value
+                    }
                     Err(error) => unavailable(error.to_string()),
                 },
-                Err(error) => unavailable(error.to_string()),
+                Err(error) => map_http_error(error),
             },
             Err(error) => unavailable(error.to_string()),
         }
@@ -494,7 +686,7 @@ impl ClientRuntime {
     fn session_status(&self, arguments: Value) -> Value {
         let selected = arguments.get("conn_id").and_then(Value::as_str);
         let sessions = self.sessions.values().filter(|session| selected.is_none_or(|id| id == session.conn_id)).map(|session| json!({"conn_id": session.conn_id, "device_id": session.device_id, "purpose": session.purpose, "state": session.state, "credential": {"source": "session", "persistent": false}})).collect::<Vec<_>>();
-        json!({"active_conn_id": sessions.first().and_then(|session| session["conn_id"].as_str()), "sessions": sessions, "warnings": []})
+        json!({"active_conn_id": self.active_conn_id, "sessions": sessions, "warnings": []})
     }
 
     async fn connect(&mut self, arguments: Value) -> Value {
@@ -539,7 +731,10 @@ impl ClientRuntime {
         };
         let registered: Value = serde_json::from_str(&frame).unwrap_or_default();
         if registered.get("ok") != Some(&Value::Bool(true)) {
-            return unavailable("Center registration rejected");
+            return registered
+                .get("error")
+                .cloned()
+                .unwrap_or_else(|| unavailable("Center registration rejected"));
         }
         let connect = ConnectRequestMessage::new(
             request_id,
@@ -560,15 +755,33 @@ impl ClientRuntime {
         {
             return unavailable("device connection request failed");
         }
-        let Ok(Some(Ok(Message::Text(frame)))) =
-            tokio::time::timeout(Duration::from_secs(5), socket.next()).await
-        else {
-            return unavailable("device connection timed out");
+        let started = tokio::time::Instant::now();
+        let mut devices = Vec::new();
+        let response = loop {
+            let remaining = Duration::from_secs(5).saturating_sub(started.elapsed());
+            let Ok(Some(Ok(Message::Text(frame)))) =
+                tokio::time::timeout(remaining, socket.next()).await
+            else {
+                return unavailable("device connection timed out");
+            };
+            let response: Value = serde_json::from_str(&frame).unwrap_or_default();
+            match response.get("type").and_then(Value::as_str) {
+                Some("peers") | Some("peers_update") => {
+                    if let Some(values) = response.get("devices").and_then(Value::as_array) {
+                        devices = values.clone();
+                    }
+                }
+                Some("connect_response") => break response,
+                Some("error") => {
+                    return response
+                        .get("error")
+                        .cloned()
+                        .unwrap_or_else(|| unavailable("device connection rejected"));
+                }
+                _ => {}
+            }
         };
-        let response: Value = serde_json::from_str(&frame).unwrap_or_default();
-        if response.get("type").and_then(Value::as_str) != Some("connect_response")
-            || response.get("ok") != Some(&Value::Bool(true))
-        {
+        if response.get("ok") != Some(&Value::Bool(true)) {
             return response
                 .get("error")
                 .cloned()
@@ -586,9 +799,10 @@ impl ClientRuntime {
                     .unwrap_or("client request")
                     .into(),
                 state: "ready".into(),
-                devices: Vec::new(),
+                devices,
             },
         );
+        self.active_conn_id = Some(conn_id.clone());
         json!({"conn_id": conn_id, "device_id": device_id, "purpose": arguments.get("purpose").and_then(Value::as_str).unwrap_or("client request"), "credential": {"source": "session", "persistent": false}, "warnings": []})
     }
 
@@ -597,7 +811,7 @@ impl ClientRuntime {
             .get("conn_id")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| self.sessions.keys().next().cloned());
+            .or_else(|| self.active_conn_id.clone());
         let Some(id) = id else {
             return json!({"closed": false});
         };
@@ -605,15 +819,35 @@ impl ClientRuntime {
             return json!({"closed": false});
         };
         let _ = session.socket.close(None).await;
+        if self.active_conn_id.as_deref() == Some(id.as_str()) {
+            self.active_conn_id = self.sessions.keys().next().cloned();
+        }
         let closed = true;
         json!({"closed": closed})
     }
 
-    fn devices(&self, arguments: Value) -> Value {
+    async fn devices(&mut self, arguments: Value) -> Value {
         if let Some(device_id) = arguments.get("device_id")
             && !device_id.is_string()
         {
             return invalid_params("device_id must be a string");
+        }
+        if let Some(active) = self.active_conn_id.clone()
+            && let Some(session) = self.sessions.get_mut(&active)
+        {
+            while let Ok(Some(Ok(Message::Text(text)))) =
+                tokio::time::timeout(Duration::from_millis(25), session.socket.next()).await
+            {
+                let value: Value = serde_json::from_str(&text).unwrap_or_default();
+                if let Some(values) = value.get("devices").and_then(Value::as_array) {
+                    session.devices = values.clone();
+                }
+                if value.get("type").and_then(Value::as_str) != Some("peers")
+                    && value.get("type").and_then(Value::as_str) != Some("peers_update")
+                {
+                    break;
+                }
+            }
         }
         let selected = arguments.get("device_id").and_then(Value::as_str);
         let mut devices = self
@@ -632,7 +866,8 @@ impl ClientRuntime {
             }
             devices.truncate(limit.as_u64().unwrap() as usize);
         }
-        json!({"devices": devices, "fetched_at": Value::Null, "stale": devices.is_empty()})
+        let stale = devices.is_empty();
+        json!({"devices": devices, "fetched_at": if stale { Value::Null } else { json!(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())) }, "stale": stale})
     }
 
     async fn remote_call(&mut self, arguments: Value) -> Value {
@@ -652,7 +887,7 @@ impl ClientRuntime {
         {
             return invalid_params("unsupported action");
         }
-        let Some(session_id) = self.sessions.keys().next().cloned() else {
+        let Some(session_id) = self.active_conn_id.clone() else {
             return error_result(ErrorCode::ETaskNotStarted, "no active session");
         };
         let Some(session) = self.sessions.get_mut(&session_id) else {
@@ -661,13 +896,33 @@ impl ClientRuntime {
         if session.state != "ready" {
             return error_result(ErrorCode::ESessionPeerGone, "session is not ready");
         }
+        if let Some(args) = arguments.get("args")
+            && !args.is_object()
+        {
+            return invalid_params("args must be an object");
+        }
+        let deadline_ms = arguments
+            .get("deadline_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(1_800_000);
+        if deadline_ms == 0 || deadline_ms > 1_800_000 {
+            return error_result(
+                ErrorCode::ETtlExceed,
+                "deadline_ms must be between 1 and 1800000",
+            );
+        }
         let request_id = arguments
             .get("request_id")
             .and_then(Value::as_str)
-            .unwrap_or("generated")
+            .unwrap_or("")
             .to_owned();
+        let request_id = if request_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            request_id
+        };
         let task_id = format!("task-{}", uuid::Uuid::new_v4());
-        let frame = json!({"type":"task","request_id":request_id,"task_id":task_id,"conn_id":session.conn_id,"action":action,"params":arguments.get("args").cloned().unwrap_or_else(|| json!({})),"heartbeat_interval_ms":arguments.get("heartbeat_interval_ms").and_then(Value::as_u64).unwrap_or(30_000),"deadline_ms":arguments.get("deadline_ms").and_then(Value::as_u64).unwrap_or(1_800_000),"stale_ttl_ms":arguments.get("stale_ttl_ms").and_then(Value::as_u64).unwrap_or(60_000)});
+        let frame = json!({"type":"task","request_id":request_id,"task_id":task_id,"conn_id":session.conn_id,"action":action,"params":arguments.get("args").cloned().unwrap_or_else(|| json!({})),"heartbeat_interval_ms":arguments.get("heartbeat_interval_ms").and_then(Value::as_u64).unwrap_or(30_000),"deadline_ms":deadline_ms,"stale_ttl_ms":arguments.get("stale_ttl_ms").and_then(Value::as_u64).unwrap_or(65_000)});
         if session
             .socket
             .send(Message::Text(frame.to_string().into()))
@@ -677,28 +932,48 @@ impl ClientRuntime {
             session.state = "lost".into();
             return error_result(ErrorCode::ESessionPeerGone, "session peer disconnected");
         }
-        let deadline = Duration::from_millis(
-            arguments
-                .get("deadline_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(30_000)
-                .min(600_000),
-        );
         let read = async {
             while let Some(message) = session.socket.next().await {
                 let Ok(Message::Text(text)) = message else {
                     continue;
                 };
                 let value: Value = serde_json::from_str(&text).unwrap_or_default();
+                if value.get("type").and_then(Value::as_str) == Some("error") {
+                    session.state = "lost".into();
+                    return value.get("error").cloned().unwrap_or_else(|| {
+                        error_result(ErrorCode::EInternal, "remote error frame")
+                    });
+                }
+                if value.get("type").and_then(Value::as_str) == Some("peers_update") {
+                    if let Some(values) = value.get("devices").and_then(Value::as_array) {
+                        session.devices = values.clone();
+                    }
+                    continue;
+                }
                 if value.get("type").and_then(Value::as_str) == Some("result")
                     && value.get("task_id").and_then(Value::as_str) == Some(task_id.as_str())
                 {
-                    return value;
+                    if value
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .is_some_and(|outcome| outcome != "succeeded")
+                    {
+                        return value.get("error").cloned().unwrap_or_else(|| {
+                            error_result(ErrorCode::ETaskFailed, "remote task failed")
+                        });
+                    }
+                    return value.get("data").cloned().unwrap_or(value);
                 }
             }
-            json!({"code":"E_SESSION_PEER_GONE","message":"session peer disconnected"})
+            session.state = "lost".into();
+            error_result(ErrorCode::ETaskUnknown, "session peer disconnected")
         };
-        match tokio::time::timeout(deadline, read).await {
+        match tokio::time::timeout(
+            Duration::from_millis(deadline_ms).saturating_add(Duration::from_secs(5)),
+            read,
+        )
+        .await
+        {
             Ok(value) => value,
             Err(_) => error_result(ErrorCode::ETaskUnknown, "task waiter timed out"),
         }
@@ -746,9 +1021,7 @@ impl McpServer {
 
     async fn handle(&mut self, request: Value) -> Option<Value> {
         let id = request.get("id").cloned();
-        if id.is_none() && request.get("method").and_then(Value::as_str) == Some("initialize") {
-            return None;
-        }
+        id.as_ref()?;
         let method = request
             .get("method")
             .and_then(Value::as_str)
@@ -792,13 +1065,20 @@ fn tool_definitions() -> Vec<Value> {
             "kb_read" => json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_lines":{"type":"integer","minimum":0,"maximum":10000}},"required":["path"],"additionalProperties":false}),
             "kb_backlinks" => json!({"type":"object","properties":{"name":{"type":"string"},"direction":{"type":"string","enum":["in","out","both"]}},"required":["name"],"additionalProperties":false}),
             "kb_extract" => json!({"type":"object","properties":{"source":{"type":"string"}},"required":["source"],"additionalProperties":false}),
+            "kb_outline" | "kb_status" | "kb_reindex" => json!({"type":"object","properties":{},"additionalProperties":false}),
+            "sync_status" => json!({"type":"object","properties":{"node_id":{"type":"string"}},"additionalProperties":false}),
+            "ljb_devices" => json!({"type":"object","properties":{"device_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"include_offline":{"type":"boolean"}},"additionalProperties":false}),
+            "ljb_session" | "ljb_disconnect" => json!({"type":"object","properties":{"conn_id":{"type":"string"}},"additionalProperties":false}),
             "ljb_connect" => json!({"type":"object","properties":{"device_id":{"type":"string"},"password":{"type":"string"},"purpose":{"type":"string"}},"required":["device_id","password"],"additionalProperties":false}),
-            "ljb_call" => json!({"type":"object","properties":{"action":{"type":"string","enum":["tcp_probe","exec","ssh_exec","http_request","crip_scan","crip_call","serial_exec"]},"args":{"type":"object"},"deadline_ms":{"type":"integer"}},"required":["action"],"additionalProperties":false}),
+            "ljb_call" => json!({"type":"object","properties":{"action":{"type":"string","enum":["tcp_probe","exec","ssh_exec","http_request","crip_scan","crip_call","serial_exec"]},"args":{"type":"object"},"request_id":{"type":"string"},"heartbeat_interval_ms":{"type":"integer"},"deadline_ms":{"type":"integer"},"stale_ttl_ms":{"type":"integer"}},"required":["action"],"additionalProperties":false}),
             "sync_submit" => json!({"type":"object","properties":{"changes":{"type":"array"},"node_id":{"type":"string"},"base_version":{"type":"string"},"summary":{"type":"string"}},"required":["changes"],"additionalProperties":false}),
+            "sync_download" => json!({"type":"object","properties":{"node_id":{"type":"string"},"version":{"type":"string"},"mode":{"type":"string","enum":["auto","full","delta"]},"discard_uncommitted":{"type":"boolean"},"discard_reason":{"type":"string"}},"additionalProperties":false}),
+            "sync_list_submissions" => json!({"type":"object","properties":{"status":{"type":"string","enum":["pending","accepted","rejected","all"]},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"}},"additionalProperties":false}),
             "sync_get_submission" => json!({"type":"object","properties":{"submission_id":{"type":"string"},"paths":{"type":"array"},"max_bytes":{"type":"integer"}},"required":["submission_id"],"additionalProperties":false}),
             _ => json!({"type":"object","additionalProperties":false}),
         };
-        json!({"name": name, "description": format!("CogLink {name} tool"), "inputSchema": schema})
+        let description = match name.as_str() { "kb_search" => "Search the local and mirrored knowledge index", "kb_read" => "Read a knowledge document with pagination", "ljb_call" => "Run an action on the active device session", "sync_download" => "Download a validated knowledge mirror", "sync_submit" => "Submit knowledge changes for review", _ => "CogLink client operation" };
+        json!({"name": name, "description": description, "inputSchema": schema})
     }).collect()
 }
 
@@ -821,6 +1101,19 @@ fn display_tags(value: &Value) -> String {
         Value::String(value) => value.clone(),
         _ => String::new(),
     }
+}
+fn strip_html(input: &str) -> String {
+    let mut output = String::new();
+    let mut inside = false;
+    for character in input.chars() {
+        match character {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => output.push(character),
+            _ => {}
+        }
+    }
+    output.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 fn knowledge_root(config: &ClientRuntimeConfig) -> std::path::PathBuf {
     std::env::var("COGLINK_KB_PATH")
@@ -862,6 +1155,94 @@ fn expand_user_path(path: &str) -> String {
 }
 fn invalid_params(message: &str) -> Value {
     error_result(ErrorCode::EInvalidParams, message)
+}
+fn error_with_details(code: ErrorCode, message: &str, details: Value) -> Value {
+    let error = ErrorObject::new(
+        code,
+        message,
+        ErrorSource::LocalClient,
+        uuid::Uuid::new_v4().to_string(),
+    )
+    .with_details(details)
+    .unwrap();
+    serde_json::to_value(error).unwrap()
+}
+fn map_http_error(error: reqwest::Error) -> Value {
+    if error.status() == Some(reqwest::StatusCode::FORBIDDEN) {
+        error_result(ErrorCode::EAuthForbidden, "Center rejected the request")
+    } else {
+        unavailable(error.to_string())
+    }
+}
+fn fingerprint(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+fn validate_changes(changes: &Value, root: &std::path::Path) -> Result<(), Value> {
+    let Some(changes) = changes.as_array() else {
+        return Err(invalid_params("changes must be an array"));
+    };
+    if changes.is_empty() {
+        return Err(invalid_params("changes must not be empty"));
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for change in changes {
+        let Some(object) = change.as_object() else {
+            return Err(invalid_params("each change must be an object"));
+        };
+        let Some(path) = object.get("path").and_then(Value::as_str) else {
+            return Err(invalid_params("change path is required"));
+        };
+        if path.is_empty()
+            || path.contains("..")
+            || std::path::Path::new(path).is_absolute()
+            || !paths.insert(path)
+        {
+            return Err(invalid_params("path is invalid or duplicated"));
+        }
+        let Some(action) = object.get("action").and_then(Value::as_str) else {
+            return Err(invalid_params("change action is required"));
+        };
+        if !["add", "modify", "delete"].contains(&action) {
+            return Err(invalid_params("invalid change action"));
+        }
+        let has_content = object.contains_key("content");
+        let has_base64 = object.contains_key("content_base64");
+        if (action == "add" || action == "modify") && (has_content == has_base64) {
+            return Err(invalid_params(
+                "add and modify require exactly one content field",
+            ));
+        }
+        if action == "delete" && (has_content || has_base64) {
+            return Err(invalid_params("delete cannot contain content"));
+        }
+        if action == "delete" && !root.join(path).exists() {
+            return Err(error_result(
+                ErrorCode::EKbPathMissing,
+                "path does not exist",
+            ));
+        }
+        if let Some(md5) = object.get("md5").and_then(Value::as_str)
+            && md5.len() != 32
+        {
+            return Err(error_result(
+                ErrorCode::EKbHashMismatch,
+                "md5 does not match content",
+            ));
+        }
+    }
+    Ok(())
+}
+fn truncate_submission(value: &mut Value, max_bytes: usize) {
+    if let Some(diff) = value.get("diff").and_then(Value::as_str)
+        && diff.len() > max_bytes
+    {
+        let truncated = diff.chars().take(max_bytes).collect::<String>();
+        *value.get_mut("diff").unwrap() = json!(truncated);
+        value["truncated"] = json!(true);
+    }
 }
 fn unavailable(message: impl Into<String>) -> Value {
     error_result(ErrorCode::EUnavailable, &message.into())

@@ -193,6 +193,14 @@ impl SqliteKnowledgeStore {
             |row| row.get(0),
         )
     }
+    pub fn documents_by_origin(&self, origin: &str) -> rusqlite::Result<Vec<StoredDocument>> {
+        let mut statement = self.connection.prepare(
+            "SELECT center_id,title,content,service,error_code,version,metadata,title_tokens,content_tokens,service_tokens,error_code_tokens,revision,deleted,origin,embedding FROM knowledge_documents WHERE origin = ?1",
+        )?;
+        statement
+            .query_map(params![origin], read_document)?
+            .collect()
+    }
     pub fn set_sync_state(&self, revision: i64, version: &str) -> rusqlite::Result<()> {
         let indexed_revision: i64 = self.connection.query_row(
             "SELECT COALESCE(MAX(revision), 0) FROM knowledge_documents",
@@ -219,6 +227,26 @@ impl SqliteKnowledgeStore {
             "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
             [],
         )?;
+        transaction.commit()
+    }
+    pub fn reset_center_for_snapshot(&mut self) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute("DELETE FROM knowledge_fts WHERE center_id IN (SELECT center_id FROM knowledge_documents WHERE origin = 'center')", [])?;
+        transaction.execute("DELETE FROM knowledge_vec WHERE center_id IN (SELECT center_id FROM knowledge_documents WHERE origin = 'center')", [])?;
+        transaction.execute(
+            "DELETE FROM knowledge_documents WHERE origin = 'center'",
+            [],
+        )?;
+        transaction.execute(
+            "UPDATE knowledge_sync_state SET revision = 0, version = '' WHERE id = 1",
+            [],
+        )?;
+        transaction.commit()
+    }
+    pub fn remove_local_documents(&mut self) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute("DELETE FROM knowledge_fts WHERE center_id IN (SELECT center_id FROM knowledge_documents WHERE origin = 'local')", [])?;
+        transaction.execute("DELETE FROM knowledge_documents WHERE origin = 'local'", [])?;
         transaction.commit()
     }
     pub fn embedding_dimension(&self) -> rusqlite::Result<Option<usize>> {

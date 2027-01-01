@@ -507,16 +507,25 @@ impl ClientRuntime {
         if bytes.len() > 20 * 1024 * 1024 {
             return error_result(ErrorCode::EPayloadTooLarge, "source exceeds 20 MiB");
         }
-        if extension == "pdf"
-            && let Ok(output) = std::process::Command::new("pdftotext")
+        if extension == "pdf" {
+            let output = match std::process::Command::new("pdftotext")
                 .args(["-layout", path.to_string_lossy().as_ref(), "-"])
                 .output()
-            && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout).into_owned();
-            if !text.trim().is_empty() {
-                let truncated = text.len() > 64 * 1024;
-                return json!({"text": text.chars().take(64 * 1024).collect::<String>(), "source_type": "pdf", "bytes": bytes.len(), "truncated": truncated});
+            {
+                Ok(output) => output,
+                Err(_) => {
+                    return error_result(
+                        ErrorCode::EExtractFailed,
+                        "PDF text extraction requires pdftotext",
+                    );
+                }
+            };
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !text.trim().is_empty() {
+                    let truncated = text.len() > 64 * 1024;
+                    return json!({"text": text.chars().take(64 * 1024).collect::<String>(), "source_type": "pdf", "bytes": bytes.len(), "truncated": truncated});
+                }
             }
         }
         let content = if extension == "pdf" {
@@ -541,17 +550,6 @@ impl ClientRuntime {
                     text.push_str(&strip_html(&xml));
                     text.push(' ');
                 }
-            }
-            if extension == "pdf"
-                && std::process::Command::new("pdftotext")
-                    .arg("-v")
-                    .output()
-                    .is_err()
-            {
-                return error_result(
-                    ErrorCode::EExtractFailed,
-                    "PDF text extraction requires pdftotext",
-                );
             }
             text.trim().to_owned()
         } else {

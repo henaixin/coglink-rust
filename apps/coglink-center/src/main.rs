@@ -438,25 +438,20 @@ fn start_outbox_worker(state: AppState) {
                         }
                     }
                     "task.result" => {
-                        let client_id = if route.is_some() {
-                            None
-                        } else {
-                            sqlx::query_scalar::<_, String>(
-                                "SELECT client_id FROM forward.task WHERE task_id = $1",
-                            )
-                            .bind(&message.entity_id)
-                            .fetch_optional(storage.pool())
-                            .await
-                            .ok()
-                            .flatten()
-                        };
-                        let client = if let Some(route) = &route {
-                            Some(route.client.clone())
-                        } else {
+                        let client_id = sqlx::query_scalar::<_, String>(
+                            "SELECT client_id FROM forward.task WHERE task_id = $1",
+                        )
+                        .bind(&message.entity_id)
+                        .fetch_optional(storage.pool())
+                        .await
+                        .ok()
+                        .flatten();
+                        let client = {
                             let hub = state.hub.lock().await;
                             client_id
                                 .as_ref()
                                 .and_then(|id| hub.clients.get(id).cloned())
+                                .or_else(|| route.as_ref().map(|route| route.client.clone()))
                         };
                         match (
                             client,

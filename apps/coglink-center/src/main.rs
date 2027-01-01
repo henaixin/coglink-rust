@@ -225,6 +225,10 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     };
                     let edge = state.hub.lock().await.edges.get(&route.edge_id).cloned();
                     if let Some(edge) = edge {
+                        if persist_task(&state, &task, &route.edge_id).await.is_err() {
+                            let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":task.request_id,"error":{"code":"E_UNAVAILABLE","message":"task persistence failed","retryable":true}}).to_string().into()));
+                            continue;
+                        }
                         state.hub.lock().await.tasks.insert(
                             task.task_id.clone(),
                             TaskRoute {
@@ -233,7 +237,6 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                                 client: outgoing.clone(),
                             },
                         );
-                        persist_task(&state, &task, &route.edge_id).await;
                         schedule_timeout(&state, &task).await;
                         let _ =
                             edge.send(Message::Text(serde_json::to_string(&task).unwrap().into()));
@@ -261,11 +264,14 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     };
                     let route = state.hub.lock().await.tasks.get(&result.task_id).cloned();
                     if let Some(route) = route.filter(|route| route.edge_id == entity_id) {
-                        state.hub.lock().await.tasks.remove(&result.task_id);
-                        finish_task(&state, &result).await;
-                        let _ = route.client.send(Message::Text(
-                            serde_json::to_string(&result).unwrap().into(),
-                        ));
+                        if finish_task(&state, &result).await.is_ok() {
+                            state.hub.lock().await.tasks.remove(&result.task_id);
+                            let _ = route.client.send(Message::Text(
+                                serde_json::to_string(&result).unwrap().into(),
+                            ));
+                        } else {
+                            let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task result persistence failed","retryable":true}}).to_string().into()));
+                        }
                     }
                 }
             }
@@ -337,18 +343,22 @@ async fn broadcast_peers(state: &AppState) {
     }
 }
 
-async fn persist_task(state: &AppState, task: &TaskMessage, edge_id: &str) {
+async fn persist_task(
+    state: &AppState,
+    task: &TaskMessage,
+    edge_id: &str,
+) -> Result<(), sqlx::Error> {
     let Some(storage) = &state.storage else {
-        return;
+        return Err(sqlx::Error::PoolClosed);
     };
     let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(task.deadline_ms as i64);
-    let _ = sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5) ON CONFLICT (task_id) DO NOTHING")
-        .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(deadline).execute(storage.pool()).await;
+    sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5) ON CONFLICT (task_id) DO NOTHING")
+        .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(deadline).execute(storage.pool()).await.map(|_| ())
 }
 
-async fn finish_task(state: &AppState, result: &ResultMessage) {
+async fn finish_task(state: &AppState, result: &ResultMessage) -> Result<(), sqlx::Error> {
     let Some(storage) = &state.storage else {
-        return;
+        return Err(sqlx::Error::PoolClosed);
     };
     let status = match result.outcome {
         coglink_protocol::TaskOutcome::Succeeded => "succeeded",
@@ -357,7 +367,7 @@ async fn finish_task(state: &AppState, result: &ResultMessage) {
     };
     let payload =
         serde_json::to_value(result).unwrap_or_else(|_| json!({"task_id": result.task_id}));
-    let _ = storage
+    storage
         .tasks()
         .finish(
             &result.task_id,
@@ -366,7 +376,8 @@ async fn finish_task(state: &AppState, result: &ResultMessage) {
             None,
             &payload,
         )
-        .await;
+        .await
+        .map(|_| ())
 }
 
 async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
@@ -376,11 +387,11 @@ async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
     let deadline = task.deadline_ms.max(1);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(deadline)).await;
-        let route = state.hub.lock().await.tasks.remove(&task_id);
+        let route = state.hub.lock().await.tasks.get(&task_id).cloned();
         if let Some(route) = route {
             let result = ResultMessage::new(
                 request_id,
-                task_id,
+                task_id.clone(),
                 coglink_protocol::TaskOutcome::Failed,
                 None,
                 Some(coglink_protocol::ErrorObject::new(
@@ -390,10 +401,12 @@ async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
                     "",
                 )),
             );
-            finish_task(&state, &result).await;
-            let _ = route.client.send(Message::Text(
-                serde_json::to_string(&result).unwrap().into(),
-            ));
+            if finish_task(&state, &result).await.is_ok() {
+                state.hub.lock().await.tasks.remove(&task_id);
+                let _ = route.client.send(Message::Text(
+                    serde_json::to_string(&result).unwrap().into(),
+                ));
+            }
         }
     });
 }

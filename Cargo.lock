@@ -953,8 +953,11 @@ version = "0.1.0"
 dependencies = [
  "coglink-config",
  "coglink-kb-local",
+ "coglink-kb-tokenizer",
  "coglink-protocol",
+ "coglink-storage-sqlite",
  "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",

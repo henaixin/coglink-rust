@@ -186,6 +186,13 @@ impl SqliteKnowledgeStore {
             |row| row.get(0),
         )
     }
+    pub fn document_count(&self) -> rusqlite::Result<i64> {
+        self.connection.query_row(
+            "SELECT COUNT(*) FROM knowledge_documents WHERE deleted = 0",
+            [],
+            |row| row.get(0),
+        )
+    }
     pub fn set_sync_state(&self, revision: i64, version: &str) -> rusqlite::Result<()> {
         let indexed_revision: i64 = self.connection.query_row(
             "SELECT COALESCE(MAX(revision), 0) FROM knowledge_documents",

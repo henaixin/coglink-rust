@@ -53,6 +53,7 @@ pub enum TaskEvent {
     FinishedWithAuthError {
         message: String,
         details: serde_json::Value,
+        data: Option<serde_json::Value>,
     },
     FinishedWithData {
         data: serde_json::Value,
@@ -85,6 +86,7 @@ pub enum TaskError {
     AuthUnauthorized {
         message: String,
         details: serde_json::Value,
+        data: Option<serde_json::Value>,
     },
     Succeeded(serde_json::Value),
     Failed(String),
@@ -313,9 +315,15 @@ async fn run_item(mut item: WorkItem) {
             outcome: TaskOutcome::Failed,
             message,
         },
-        Ok(Some(Ok(Err(TaskError::AuthUnauthorized { message, details })))) => {
-            TaskEvent::FinishedWithAuthError { message, details }
-        }
+        Ok(Some(Ok(Err(TaskError::AuthUnauthorized {
+            message,
+            details,
+            data,
+        })))) => TaskEvent::FinishedWithAuthError {
+            message,
+            details,
+            data,
+        },
         Ok(Some(Ok(Err(TaskError::InvalidParams(message))))) => TaskEvent::FinishedWithError {
             outcome: TaskOutcome::NotExecuted,
             message,
@@ -385,10 +393,18 @@ pub fn task_result_from_event(
                 TaskError::Failed(message)
             },
         )),
-        TaskEvent::FinishedWithAuthError { message, details } => Some(result_for_task_error(
+        TaskEvent::FinishedWithAuthError {
+            message,
+            details,
+            data,
+        } => Some(result_for_task_error(
             request_id,
             task_id,
-            TaskError::AuthUnauthorized { message, details },
+            TaskError::AuthUnauthorized {
+                message,
+                details,
+                data,
+            },
         )),
         TaskEvent::FinishedWithData { data } => Some(ResultMessage::new(
             request_id,
@@ -495,12 +511,16 @@ pub fn result_for_task_error(
         TaskError::InvalidParams(message) => {
             (TaskOutcome::NotExecuted, ErrorCode::EInvalidParams, message)
         }
-        TaskError::AuthUnauthorized { message, details } => {
+        TaskError::AuthUnauthorized {
+            message,
+            details,
+            data,
+        } => {
             return ResultMessage::new(
                 request_id.clone(),
                 task_id,
                 TaskOutcome::Failed,
-                None,
+                data,
                 Some(
                     ErrorObject::new(
                         ErrorCode::EAuthUnauthorized,

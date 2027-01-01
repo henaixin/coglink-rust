@@ -854,6 +854,40 @@ async fn execute_crip_request(
             "crip_call requires a valid op".into(),
         ));
     }
+    let call_method = params
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let call_path = params.get("path").and_then(serde_json::Value::as_str);
+    let call_risk = if op == Some("call") {
+        Some(validate_crip_operation(
+            params,
+            &call_method,
+            call_path.unwrap_or("/"),
+            false,
+        )?)
+    } else {
+        None
+    };
+    if op == Some("batch") {
+        let items = params
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| TaskError::InvalidParams("crip_call batch requires items".into()))?;
+        for item in items {
+            let method = item
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let path = item
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| TaskError::InvalidParams("CRIP batch item requires path".into()))?;
+            validate_crip_operation(params, &method, path, true)?;
+        }
+    }
     let timeout_ms = params
         .get("timeout_ms")
         .and_then(serde_json::Value::as_u64)
@@ -919,6 +953,12 @@ async fn execute_crip_request(
                 "error_code": login_error_code,
                 "error_msg": login_body.get("message").cloned().unwrap_or(serde_json::Value::Null)
             }),
+            data: Some(serde_json::json!({
+                "op": op.unwrap_or("call"),
+                "authenticated": false,
+                "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
+                "target_reason": "explicit"
+            })),
         });
     }
     let token = login_body
@@ -955,43 +995,123 @@ async fn execute_crip_request(
                 .send()
                 .await
                 .map_err(|error| TaskError::Failed(format!("CRIP scan failed: {error}")))?;
+            if response.status().as_u16() == 401 {
+                return Err(TaskError::AuthUnauthorized {
+                    message: "CRIP scan unauthorized".into(),
+                    details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
+                    data: Some(
+                        serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                    ),
+                });
+            }
             responses.push((scan_path, response.text().await.unwrap_or_default()));
         }
         let app_config = responses
             .first()
-            .map(|(_, body)| body.as_str())
+            .map(|(_, body)| body.clone())
             .unwrap_or_default();
+        let mut dynamic_javascript = String::new();
+        if let Ok(registry) = serde_json::from_str::<serde_json::Value>(&app_config) {
+            let app_names = registry
+                .get("register")
+                .and_then(serde_json::Value::as_object)
+                .map(|apps| apps.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            for app in app_names {
+                let app_path = format!("/app/{app}/");
+                let response = client
+                    .get(format!("{base}{app_path}"))
+                    .bearer_auth(token)
+                    .header("User-Agent", &user_agent)
+                    .timeout(Duration::from_millis(timeout_ms))
+                    .send()
+                    .await
+                    .map_err(|error| TaskError::Failed(format!("CRIP scan failed: {error}")))?;
+                if response.status().as_u16() == 401 {
+                    return Err(TaskError::AuthUnauthorized {
+                        message: "CRIP scan unauthorized".into(),
+                        details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
+                        data: Some(
+                            serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                        ),
+                    });
+                }
+                let html = response.text().await.unwrap_or_default();
+                responses.push(("dynamic", format!("{app_path}{html}")));
+                for script in extract_script_paths(&html) {
+                    let response = client
+                        .get(format!("{base}{script}"))
+                        .bearer_auth(token)
+                        .header("User-Agent", &user_agent)
+                        .timeout(Duration::from_millis(timeout_ms))
+                        .send()
+                        .await
+                        .map_err(|error| TaskError::Failed(format!("CRIP scan failed: {error}")))?;
+                    if response.status().as_u16() == 401 {
+                        return Err(TaskError::AuthUnauthorized {
+                            message: "CRIP scan unauthorized".into(),
+                            details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
+                            data: Some(
+                                serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                            ),
+                        });
+                    }
+                    let body = response.text().await.unwrap_or_default();
+                    dynamic_javascript.push_str(&body);
+                    responses.push(("dynamic-js", body));
+                }
+            }
+        }
         let html = responses
             .iter()
             .find(|(path, _)| *path == "/app/main-app/")
             .map(|(_, body)| body.as_str())
             .unwrap_or_default();
-        let javascript = responses
+        let mut javascript = responses
             .iter()
             .find(|(path, _)| *path == "/app/main-app/static/js/app.js")
-            .map(|(_, body)| body.as_str())
+            .map(|(_, body)| body.to_owned())
             .unwrap_or_default();
-        let (apps, mut routes_detail) = parse_crip_registry(app_config);
-        let (js_routes, apis_detail) = parse_crip_javascript(javascript);
+        javascript.push_str(&dynamic_javascript);
+        let (apps, mut routes_detail) = parse_crip_registry(&app_config);
+        if let Ok(registry) = serde_json::from_str::<serde_json::Value>(&app_config) {
+            if let Some(register) = registry
+                .get("register")
+                .and_then(serde_json::Value::as_object)
+            {
+                for app in register.keys() {
+                    routes_detail.push(serde_json::json!({"path": format!("/app/{app}/")}));
+                }
+            }
+        }
+        let (js_routes, apis_detail) = parse_crip_javascript(&javascript);
+        let include_menu = params
+            .get("include")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().any(|item| item.as_str() == Some("menu")))
+            .unwrap_or(true);
+        if !include_menu {
+            routes_detail.clear();
+        }
         routes_detail.extend(js_routes);
         routes_detail
             .sort_by(|left, right| left["path"].to_string().cmp(&right["path"].to_string()));
         routes_detail.dedup_by(|left, right| left.get("path") == right.get("path"));
         return Ok(serde_json::json!({
             "op": "scan",
-            "authenticated": true,
             "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
             "target_reason": "explicit",
-            "risk_level": "R0",
             "apps": apps,
             "routes": routes_detail.len(),
             "routes_detail": routes_detail,
             "apis": apis_detail.len(),
             "apis_detail": apis_detail,
             "truncated": false,
-            "registry_error": if app_config.is_empty() { serde_json::Value::String("empty response".into()) } else { serde_json::Value::Null },
+            "registry_error": app_config.is_empty(),
             "login_page_error": html.is_empty(),
             "platform_error_codes": [],
+            "skipped_over_limit": 0,
+            "skipped_fetch_error": 0,
             "duration_ms": scan_started.elapsed().as_millis()
         }));
     }
@@ -1026,11 +1146,20 @@ async fn execute_crip_request(
             if let Some(body) = item.get("body") {
                 request = request.json(body);
             }
+            if let Some(query) = item.get("query").and_then(serde_json::Value::as_object) {
+                request = request.query(query);
+            }
             let response = request
                 .send()
                 .await
                 .map_err(|error| TaskError::Failed(format!("CRIP batch call failed: {error}")))?;
             let status = response.status();
+            if !status.is_success() {
+                return Err(TaskError::Failed(format!(
+                    "CRIP batch item {index} failed with HTTP {}",
+                    status.as_u16()
+                )));
+            }
             executed.push(serde_json::json!({
                 "index": index,
                 "ok": status.is_success(),
@@ -1039,7 +1168,7 @@ async fn execute_crip_request(
             }));
         }
         return Ok(
-            serde_json::json!({"op": "batch", "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "count": executed.len(), "executed": executed.len(), "succeeded": executed.iter().filter(|item| item.get("ok").and_then(serde_json::Value::as_bool) == Some(true)).count(), "items": executed}),
+            serde_json::json!({"op": "batch", "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "count": executed.len(), "executed": executed.len(), "succeeded": true, "items": executed}),
         );
     }
     let path = params
@@ -1067,6 +1196,9 @@ async fn execute_crip_request(
     if let Some(body) = params.get("body") {
         request = request.json(body);
     }
+    if let Some(query) = params.get("query").and_then(serde_json::Value::as_object) {
+        request = request.query(query);
+    }
     let response = request
         .send()
         .await
@@ -1083,7 +1215,7 @@ async fn execute_crip_request(
         })
         .collect::<serde_json::Map<_, _>>();
     let body = response.text().await.unwrap_or_default();
-    let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "risk_level": "R0", "status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
+    let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "risk_level": call_risk.unwrap_or("R0"), "status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
     if action == "crip_scan" {
         result["apps"] = public_body
             .get("apps")
@@ -1115,7 +1247,10 @@ fn parse_crip_registry(body: &str) -> (usize, Vec<serde_json::Value>) {
                     .and_then(serde_json::Value::as_str)
                     .filter(|path| !path.is_empty())
                 {
-                    routes.push(serde_json::json!({"path": path}));
+                    routes.push(serde_json::json!({
+                        "path": path,
+                        "title": object.get("title").and_then(serde_json::Value::as_str)
+                    }));
                 }
                 for child in object.values() {
                     walk(child, routes);
@@ -1158,25 +1293,49 @@ fn quoted_values_after(source: &str, key: &str) -> Vec<String> {
     values
 }
 
+fn extract_script_paths(html: &str) -> Vec<String> {
+    html.split("<script")
+        .filter_map(|part| {
+            let source = part.find("src=")?;
+            let rest = &part[source + 4..];
+            let quote = rest.chars().next()?;
+            let end = rest[1..].find(quote)? + 1;
+            Some(rest[1..end].to_owned())
+        })
+        .filter(|path| path.starts_with('/'))
+        .collect()
+}
+
 fn parse_crip_javascript(source: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-    let routes = quoted_values_after(source, "path:")
+    let mut route_values = quoted_values_after(source, "path:");
+    route_values.extend(quoted_values_after(source, "\"path\":"));
+    let routes = route_values
         .into_iter()
         .filter(|path| path.starts_with('/') && !path.contains('.') && !path.contains(' '))
         .map(|path| serde_json::json!({"path": path}))
         .collect::<Vec<_>>();
     let mut apis = Vec::new();
-    for url in quoted_values_after(source, "url:") {
+    let mut url_values = quoted_values_after(source, "url:");
+    url_values.extend(quoted_values_after(source, "\"url\":"));
+    for url in url_values {
         if !url.starts_with('/') || url.contains(' ') {
             continue;
         }
-        let Some(index) = source.find(&format!("url: \"{url}\"")) else {
-            continue;
-        };
+        let index = source
+            .find(&format!("url: \"{url}\""))
+            .or_else(|| source.find(&format!("\"url\":\"{url}\"")));
+        let Some(index) = index else { continue };
         let start = index.saturating_sub(400);
         let nearby = &source[start..(index + url.len() + 200).min(source.len())];
-        let Some(base) = quoted_values_after(nearby, "baseURL:").into_iter().next() else {
-            continue;
-        };
+        let base = quoted_values_after(nearby, "baseURL:")
+            .into_iter()
+            .next()
+            .or_else(|| {
+                quoted_values_after(nearby, "\"baseURL\":")
+                    .into_iter()
+                    .next()
+            });
+        let Some(base) = base else { continue };
         let method = quoted_values_after(nearby, "method:")
             .into_iter()
             .next()
@@ -1200,6 +1359,82 @@ fn sm2_encrypt_password(public_key: &str, password: &str) -> Result<String, Task
         .map_err(|_| TaskError::Failed("CRIP SM2 password encryption failed".into()))?;
     let encrypted = encrypted.strip_prefix(&[0x04]).unwrap_or(&encrypted);
     Ok(STANDARD.encode(encrypted))
+}
+
+fn validate_crip_path(path: &str) -> Result<(), TaskError> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains("..")
+        || path.contains("://")
+    {
+        return Err(TaskError::InvalidParams("CRIP path is invalid".into()));
+    }
+    Ok(())
+}
+
+fn crip_risk(method: &str, path: &str) -> &'static str {
+    if method == "GET"
+        || (method == "POST"
+            && matches!(path, "/cb/log/search" | "/cb/log/list" | "/usm/camera/list"))
+    {
+        return "R0";
+    }
+    if method == "DELETE"
+        || [
+            "/delete", "/remove", "/purge", "/batch", "/install", "/package", "/publish",
+            "/job/run", "/start", "/stop",
+        ]
+        .iter()
+        .any(|marker| path.contains(marker))
+    {
+        return "R2";
+    }
+    if matches!(method, "POST" | "PUT" | "PATCH") {
+        "R1"
+    } else {
+        "R2"
+    }
+}
+
+fn validate_crip_operation(
+    params: &serde_json::Value,
+    method: &str,
+    path: &str,
+    batch: bool,
+) -> Result<&'static str, TaskError> {
+    validate_crip_path(path)?;
+    let risk = crip_risk(method, path);
+    if batch && params.get("confirmed").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(TaskError::InvalidParams(
+            "CRIP batch requires confirmed=true".into(),
+        ));
+    }
+    if risk != "R0"
+        && params
+            .get("target")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+    {
+        return Err(TaskError::InvalidParams(
+            "CRIP write operation requires target".into(),
+        ));
+    }
+    if risk == "R1" && params.get("confirmed").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(TaskError::InvalidParams(
+            "CRIP R1 operation requires confirmed=true".into(),
+        ));
+    }
+    if risk == "R2"
+        && params
+            .get("confirm_token")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+    {
+        return Err(TaskError::InvalidParams(
+            "CRIP R2 operation requires confirm_token".into(),
+        ));
+    }
+    Ok(risk)
 }
 
 async fn execute_http_request(
@@ -1587,6 +1822,21 @@ mod tests {
             execute_task("crip_call".into(), serde_json::json!({})).await,
             Err(TaskError::InvalidParams(_))
         ));
+    }
+
+    #[test]
+    fn validates_crip_write_confirmation_and_paths() {
+        let params = serde_json::json!({"target": "edge"});
+        assert!(matches!(
+            validate_crip_operation(&params, "POST", "/usm/camera/add", false),
+            Err(TaskError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            validate_crip_path("/../etc"),
+            Err(TaskError::InvalidParams(_))
+        ));
+        assert_eq!(crip_risk("GET", "/echo"), "R0");
+        assert_eq!(crip_risk("DELETE", "/usm/camera/delete"), "R2");
     }
 
     #[tokio::test]

@@ -1220,8 +1220,13 @@ fn extract_pdf_text(bytes: &[u8]) -> String {
     if streams.is_empty() {
         streams.push(String::from_utf8_lossy(bytes).into_owned());
     }
+    let mut cmap = std::collections::BTreeMap::<u16, char>::new();
+    for text in &streams {
+        parse_pdf_cmap(text, &mut cmap);
+    }
     let mut extracted = Vec::new();
-    for text in streams {
+    for text in &streams {
+        extract_pdf_hex_text(text, &cmap, &mut extracted);
         let mut rest = text.as_str();
         while let Some(start) = rest.find('(') {
             rest = &rest[start + 1..];
@@ -1238,6 +1243,51 @@ fn extract_pdf_text(bytes: &[u8]) -> String {
         String::from_utf8_lossy(bytes).into_owned()
     } else {
         result
+    }
+}
+fn parse_pdf_cmap(text: &str, cmap: &mut std::collections::BTreeMap<u16, char>) {
+    for line in text.lines() {
+        let values = line
+            .split('<')
+            .skip(1)
+            .filter_map(|part| part.split('>').next())
+            .collect::<Vec<_>>();
+        if values.len() >= 2
+            && let (Ok(source), Ok(target)) = (
+                u16::from_str_radix(values[0], 16),
+                u32::from_str_radix(values[1], 16),
+            )
+            && let Some(character) = char::from_u32(target)
+        {
+            cmap.insert(source, character);
+        }
+    }
+}
+fn extract_pdf_hex_text(
+    text: &str,
+    cmap: &std::collections::BTreeMap<u16, char>,
+    output: &mut Vec<String>,
+) {
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('>') else { break };
+        let token = &rest[..end];
+        let tail = &rest[end + 1..rest.len().min(end + 12)];
+        if tail.contains("Tj") && token.len() % 4 == 0 {
+            let mut value = String::new();
+            for chunk in token.as_bytes().chunks(4) {
+                if let Ok(code) = u16::from_str_radix(std::str::from_utf8(chunk).unwrap_or(""), 16)
+                    && let Some(character) = cmap.get(&code)
+                {
+                    value.push(*character);
+                }
+            }
+            if !value.is_empty() {
+                output.push(value);
+            }
+        }
+        rest = &rest[end + 1..];
     }
 }
 fn knowledge_root(config: &ClientRuntimeConfig) -> std::path::PathBuf {

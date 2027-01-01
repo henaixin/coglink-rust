@@ -299,7 +299,7 @@ impl KnowledgeSyncClient {
 
     async fn apply_snapshot(&self, index: &mut LocalKnowledgeIndex) -> Result<(), SyncError> {
         let snapshot = self.fetch_snapshot().await?;
-        index.store.reset_for_snapshot()?;
+        index.store.reset_center_for_snapshot()?;
         for document in &snapshot.documents {
             index.store.upsert(&to_stored_document(document))?;
         }

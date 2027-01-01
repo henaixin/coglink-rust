@@ -926,13 +926,20 @@ name = "coglink-edge"
 version = "0.1.0"
 dependencies = [
  "coglink-config",
+ "coglink-identity",
  "coglink-protocol",
  "coglink-ui-gpui",
+ "uuid",
 ]
 
 [[package]]
 name = "coglink-identity"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "coglink-kb-center"
@@ -999,6 +1006,10 @@ dependencies = [
 [[package]]
 name = "coglink-runner"
 version = "0.1.0"
+dependencies = [
+ "coglink-protocol",
+ "tokio",
+]
 
 [[package]]
 name = "coglink-storage-pg"

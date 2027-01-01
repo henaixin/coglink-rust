@@ -8,6 +8,8 @@ license.workspace = true
 coglink-config = { path = "../../crates/coglink-config" }
 coglink-protocol = { path = "../../crates/coglink-protocol" }
 coglink-ui-gpui = { path = "../../crates/coglink-ui-gpui" }
+coglink-identity = { path = "../../crates/coglink-identity" }
+uuid.workspace = true
 
 [lints]
 workspace = true

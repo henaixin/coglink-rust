@@ -566,6 +566,22 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json:
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(30_000)
         .min(600_000);
+    if params
+        .get("timeout_ms")
+        .is_some_and(|value| value.as_u64().is_none())
+    {
+        return Err(TaskError::InvalidParams(
+            "timeout_ms must be an integer".into(),
+        ));
+    }
+    if params
+        .get("timeout_ms")
+        .is_some_and(|value| value.as_u64() == Some(0))
+    {
+        return Err(TaskError::InvalidParams(
+            "timeout_ms must be greater than zero".into(),
+        ));
+    }
     let started = Instant::now();
     let output = tokio::time::timeout(
         Duration::from_millis(timeout_ms),
@@ -574,15 +590,26 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json:
     .await
     .map_err(|_| TaskError::TimedOut)?
     .map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?;
+    let (stdout, stdout_truncated) = truncate_output(&output.stdout);
+    let (stderr, stderr_truncated) = truncate_output(&output.stderr);
     Ok(serde_json::json!({
         "exit_code": output.status.code(),
-        "stdout": String::from_utf8_lossy(&output.stdout),
-        "stderr": String::from_utf8_lossy(&output.stderr),
-        "stdout_truncated": false,
-        "stderr_truncated": false,
+        "stdout": stdout,
+        "stderr": stderr,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
         "duration_ms": started.elapsed().as_millis(),
         "timed_out": false
     }))
+}
+
+fn truncate_output(bytes: &[u8]) -> (String, bool) {
+    let truncated = bytes.len() > 65_536;
+    let end = bytes.len().min(65_536);
+    (
+        String::from_utf8_lossy(&bytes[..end]).into_owned(),
+        truncated,
+    )
 }
 
 fn split_command_line(command: &str) -> Option<Vec<String>> {
@@ -678,6 +705,15 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
         .get("password")
         .or_else(|| params.get("auth").and_then(|auth| auth.get("password")))
         .and_then(serde_json::Value::as_str);
+    let private_key = params
+        .get("auth")
+        .and_then(|auth| auth.get("private_key_path"))
+        .and_then(serde_json::Value::as_str);
+    if password.is_some() && private_key.is_some() {
+        return Err(TaskError::InvalidParams(
+            "ssh_exec password and private_key_path are mutually exclusive".into(),
+        ));
+    }
     let ssh_binary = std::env::var("COGLINK_SSH_BIN").unwrap_or_else(|_| "ssh".into());
     let mut ssh_process = if password.is_some() {
         let mut process = tokio::process::Command::new(
@@ -691,11 +727,7 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
     } else {
         tokio::process::Command::new(ssh_binary)
     };
-    if let Some(key) = params
-        .get("auth")
-        .and_then(|auth| auth.get("private_key_path"))
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(key) = private_key {
         ssh_process.args(["-i", key]);
     }
     if let Some(known_hosts) = params
@@ -810,12 +842,23 @@ async fn execute_http_request(
         .to_ascii_uppercase()
         .parse::<reqwest::Method>()
         .map_err(|error| TaskError::InvalidParams(format!("{action} invalid method: {error}")))?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| TaskError::Failed(format!("{action} client failed: {error}")))?;
     let timeout_ms = params
         .get("timeout_ms")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(30_000)
         .min(120_000);
+    if params
+        .get("timeout_ms")
+        .is_some_and(|value| value.as_u64().is_none())
+    {
+        return Err(TaskError::InvalidParams(
+            "timeout_ms must be an integer".into(),
+        ));
+    }
     if params
         .get("timeout_ms")
         .is_some_and(|value| value.as_u64() == Some(0))
@@ -870,6 +913,11 @@ async fn execute_http_request(
             let value = value
                 .as_str()
                 .ok_or_else(|| TaskError::InvalidParams("headers values must be strings".into()))?;
+            if value.contains('\r') || value.contains('\n') {
+                return Err(TaskError::InvalidParams(
+                    "headers values cannot contain CRLF".into(),
+                ));
+            }
             request = request.header(name, value);
         }
     }
@@ -906,13 +954,15 @@ async fn execute_http_request(
             headers
         });
     let mut body = response
-        .text()
+        .bytes()
         .await
-        .map_err(|error| TaskError::Failed(format!("{action} response failed: {error}")))?;
+        .map_err(|error| TaskError::Failed(format!("{action} response failed: {error}")))?
+        .to_vec();
     let body_truncated = body.len() > 65_536;
     if body_truncated {
         body.truncate(65_536);
     }
+    let body = String::from_utf8_lossy(&body).into_owned();
     Ok(
         serde_json::json!({"status": status, "headers": headers, "body": body, "body_truncated": body_truncated, "duration_ms": started.elapsed().as_millis()}),
     )
@@ -934,18 +984,8 @@ async fn execute_serial_command(
         .get("op")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("exec");
-    if !matches!(op, "exec" | "list" | "write") {
+    if !matches!(op, "exec" | "list") {
         return Err(TaskError::InvalidParams("serial_exec op is invalid".into()));
-    }
-    if op == "write"
-        && !params
-            .get("confirmed")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    {
-        return Err(TaskError::InvalidParams(
-            "serial_exec write requires confirmed=true".into(),
-        ));
     }
     if op == "list" {
         return Ok(serde_json::json!({

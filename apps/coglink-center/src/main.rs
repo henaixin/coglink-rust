@@ -225,8 +225,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     };
                     let edge = state.hub.lock().await.edges.get(&route.edge_id).cloned();
                     if let Some(edge) = edge {
-                        if persist_task(&state, &task, &route.edge_id).await.is_err() {
-                            let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":task.request_id,"error":{"code":"E_UNAVAILABLE","message":"task persistence failed","retryable":true}}).to_string().into()));
+                        if let Err(error) = persist_task(&state, &task, &route.edge_id).await {
+                            let duplicate = error.to_string() == "duplicate task_id";
+                            let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":task.request_id,"error":{"code":if duplicate { "E_INVALID_PARAMS" } else { "E_UNAVAILABLE" },"message":if duplicate { "duplicate task_id" } else { "task persistence failed" },"retryable":!duplicate}}).to_string().into()));
                             continue;
                         }
                         state.hub.lock().await.tasks.insert(
@@ -383,14 +384,74 @@ async fn mark_outbox_sent(state: &AppState, event_type: &str, task_id: &str) {
     let Some(storage) = &state.storage else {
         return;
     };
-    if let Ok(messages) = storage.outbox().pending(100).await {
-        for message in messages
-            .into_iter()
-            .filter(|message| message.event_type == event_type && message.entity_id == task_id)
-        {
-            let _ = storage.outbox().mark_sent(message.outbox_id).await;
+    let _ = sqlx::query("UPDATE forward.websocket_outbox SET sent_at = now(), last_error = NULL WHERE event_type = $1 AND entity_id = $2 AND sent_at IS NULL")
+        .bind(event_type).bind(task_id).execute(storage.pool()).await;
+}
+
+fn start_outbox_worker(state: AppState) {
+    tokio::spawn(async move {
+        let Some(storage) = state.storage.clone() else {
+            return;
+        };
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            interval.tick().await;
+            let Ok(messages) = storage.outbox().pending(100).await else {
+                continue;
+            };
+            for message in messages {
+                let route = state
+                    .hub
+                    .lock()
+                    .await
+                    .tasks
+                    .get(&message.entity_id)
+                    .cloned();
+                let sent = match message.event_type.as_str() {
+                    "task.dispatch" => {
+                        let edge = {
+                            let hub = state.hub.lock().await;
+                            route
+                                .as_ref()
+                                .and_then(|route| hub.edges.get(&route.edge_id).cloned())
+                        };
+                        match (
+                            edge,
+                            serde_json::from_value::<TaskMessage>(message.payload.clone()),
+                        ) {
+                            (Some(edge), Ok(task)) => edge
+                                .send(Message::Text(serde_json::to_string(&task).unwrap().into()))
+                                .is_ok(),
+                            _ => false,
+                        }
+                    }
+                    "task.result" => {
+                        match (
+                            route,
+                            serde_json::from_value::<ResultMessage>(message.payload.clone()),
+                        ) {
+                            (Some(route), Ok(result)) => route
+                                .client
+                                .send(Message::Text(
+                                    serde_json::to_string(&result).unwrap().into(),
+                                ))
+                                .is_ok(),
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if sent {
+                    let _ = storage.outbox().mark_sent(message.outbox_id).await;
+                } else {
+                    let _ = storage
+                        .outbox()
+                        .record_failure(message.outbox_id, "outbox route unavailable")
+                        .await;
+                }
+            }
         }
-    }
+    });
 }
 
 async fn finish_task(state: &AppState, result: &ResultMessage) -> Result<(), sqlx::Error> {
@@ -454,6 +515,25 @@ async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
                 mark_outbox_sent(&state, "task.result", &task_id).await;
             } else {
                 let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task timeout persistence failed","retryable":true}}).to_string().into()));
+                let retry_state = state.clone();
+                let retry_result = result.clone();
+                let retry_task_id = task_id.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if finish_task(&retry_state, &retry_result).await.is_ok() {
+                            if let Some(route) =
+                                retry_state.hub.lock().await.tasks.remove(&retry_task_id)
+                            {
+                                let _ = route.client.send(Message::Text(
+                                    serde_json::to_string(&retry_result).unwrap().into(),
+                                ));
+                                mark_outbox_sent(&retry_state, "task.result", &retry_task_id).await;
+                            }
+                            break;
+                        }
+                    }
+                });
             }
         }
     });
@@ -817,20 +897,19 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind((center.server.host.as_str(), center.server.port))
         .await
         .expect("bind Center HTTP listener");
-    axum::serve(
-        listener,
-        router(AppState {
-            embedding: settings,
-            knowledge,
-            storage,
-            hub: Arc::new(Mutex::new(Hub::default())),
-            enrollment_token: center.edge_enroll_token,
-            client_id: center.security.client_id,
-            client_secret: center.security.client_secret,
-        }),
-    )
-    .await
-    .expect("serve Center HTTP routes");
+    let state = AppState {
+        embedding: settings,
+        knowledge,
+        storage,
+        hub: Arc::new(Mutex::new(Hub::default())),
+        enrollment_token: center.edge_enroll_token,
+        client_id: center.security.client_id,
+        client_secret: center.security.client_secret,
+    };
+    start_outbox_worker(state.clone());
+    axum::serve(listener, router(state))
+        .await
+        .expect("serve Center HTTP routes");
 }
 
 fn database_url_from_file(path: &str) -> Result<String, String> {

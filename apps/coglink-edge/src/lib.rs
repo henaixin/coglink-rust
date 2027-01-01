@@ -1042,7 +1042,7 @@ async fn execute_crip_request(
                 != Some(true)
         {
             return Err(TaskError::InvalidParams(format!(
-                "unverified fields require acknowledge_unverified=true: {}",
+                "未验证字段需要 acknowledge_unverified=true：{}",
                 unverified_fields.join(", ")
             )));
         }
@@ -1070,7 +1070,7 @@ async fn execute_crip_request(
                     != Some(true)
             {
                 return Err(TaskError::InvalidParams(format!(
-                    "unverified fields require acknowledge_unverified=true: {}",
+                    "未验证字段需要 acknowledge_unverified=true：{}",
                     unverified_fields.join(", ")
                 )));
             }
@@ -1078,6 +1078,27 @@ async fn execute_crip_request(
                 .get("body")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
+            let mut impact = vec![format!(
+                "将执行 {} {}",
+                call_method,
+                call_path.unwrap_or("/")
+            )];
+            if let Some(body_object) = body.as_object() {
+                if !body_object.is_empty() {
+                    impact.push(format!(
+                        "将写入 {} 个字段：{}",
+                        body_object.len(),
+                        body_object.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+            impact.push(format!(
+                "执行位置：{}",
+                params
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("edge")
+            ));
             return Ok(serde_json::json!({
                 "op": "call",
                 "authenticated": true,
@@ -1091,7 +1112,7 @@ async fn execute_crip_request(
                     "before": null,
                     "before_source": "unavailable",
                     "before_read_at": rfc3339_now(),
-                    "impact": [format!("will execute {} {}", call_method, call_path.unwrap_or("/")), format!("execution location: {}", params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"))],
+                    "impact": impact,
                     "unverified_fields": unverified_fields,
                     "before_source_detail": {"path": call_path.unwrap_or("/"), "reason": "no_reader"},
                 },
@@ -1703,7 +1724,7 @@ fn confirmation_token(params: &serde_json::Value) -> String {
     let issued_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
+        .as_millis() as u64;
     let nonce = Uuid::new_v4().simple().to_string();
     let material = format!(
         "{}|{issued_at}|{nonce}",
@@ -1737,8 +1758,8 @@ fn valid_confirmation_token(params: &serde_json::Value, token: &str) -> bool {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    if timestamp > now || now.saturating_sub(timestamp) > 600 {
+        .as_millis() as u64;
+    if timestamp > now || now.saturating_sub(timestamp) > 600_000 {
         return false;
     }
     let mut canonical = params.clone();
@@ -1760,8 +1781,8 @@ fn confirmation_issued_at(token: &str) -> Option<u64> {
     token.split(':').next()?.parse().ok()
 }
 
-fn rfc3339_from_secs(seconds: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + Duration::from_secs(seconds))
+fn rfc3339_from_secs(milliseconds: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + Duration::from_millis(milliseconds))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 

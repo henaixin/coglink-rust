@@ -31,6 +31,8 @@ type Outgoing = mpsc::UnboundedSender<Message>;
 struct Hub {
     edges: HashMap<String, Outgoing>,
     clients: HashMap<String, Outgoing>,
+    sessions: HashMap<String, Outgoing>,
+    session_entities: HashMap<String, String>,
     connections: HashMap<String, Connection>,
     tasks: HashMap<String, TaskRoute>,
 }
@@ -152,6 +154,10 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                         }
                         WsRole::Client => {
                             hub.clients.insert(entity_id.clone(), outgoing.clone());
+                            hub.sessions
+                                .insert(client_session_id.clone(), outgoing.clone());
+                            hub.session_entities
+                                .insert(client_session_id.clone(), entity_id.clone());
                         }
                     }
                     drop(hub);
@@ -286,7 +292,15 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
             hub.edges.remove(&entity_id);
         }
         Some(WsRole::Client) => {
-            hub.clients.remove(&entity_id);
+            hub.sessions.remove(&client_session_id);
+            hub.session_entities.remove(&client_session_id);
+            if !hub
+                .session_entities
+                .values()
+                .any(|value| value == &entity_id)
+            {
+                hub.clients.remove(&entity_id);
+            }
         }
         None => {}
     }
@@ -448,10 +462,16 @@ fn start_outbox_worker(state: AppState) {
                         .flatten();
                         let client = {
                             let hub = state.hub.lock().await;
-                            client_id
+                            route
                                 .as_ref()
-                                .and_then(|id| hub.clients.get(id).cloned())
-                                .or_else(|| route.as_ref().map(|route| route.client.clone()))
+                                .and_then(|route| {
+                                    hub.sessions.get(&route.client_session_id).cloned()
+                                })
+                                .or_else(|| {
+                                    client_id
+                                        .as_ref()
+                                        .and_then(|id| hub.clients.get(id).cloned())
+                                })
                         };
                         match (
                             client,

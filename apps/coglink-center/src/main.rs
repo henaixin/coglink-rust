@@ -21,10 +21,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Duration, timeout};
 
@@ -60,7 +57,7 @@ struct AppState {
     enrollment_token: Option<String>,
     client_id: String,
     client_secret: String,
-    outbox_inflight: Arc<Mutex<HashSet<i64>>>,
+    outbox_inflight: Arc<Mutex<HashMap<i64, bool>>>,
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -390,14 +387,24 @@ fn start_outbox_worker(state: AppState) {
                 continue;
             };
             for message in messages {
-                if message.retry_count >= 10 {
-                    continue;
-                }
-                {
+                let delivered = {
                     let mut inflight = state.outbox_inflight.lock().await;
-                    if !inflight.insert(message.outbox_id) {
-                        continue;
+                    *inflight.entry(message.outbox_id).or_insert(false)
+                };
+                if delivered {
+                    if storage.outbox().mark_sent(message.outbox_id).await.ok() == Some(true) {
+                        state
+                            .outbox_inflight
+                            .lock()
+                            .await
+                            .remove(&message.outbox_id);
+                    } else {
+                        let _ = storage
+                            .outbox()
+                            .record_failure(message.outbox_id, "outbox mark_sent failed")
+                            .await;
                     }
+                    continue;
                 }
                 let route = state
                     .hub
@@ -468,9 +475,25 @@ fn start_outbox_worker(state: AppState) {
                     _ => false,
                 };
                 if sent {
-                    let _ = storage.outbox().mark_sent(message.outbox_id).await;
-                    if message.event_type == "task.result" {
-                        state.hub.lock().await.tasks.remove(&message.entity_id);
+                    if storage.outbox().mark_sent(message.outbox_id).await.ok() == Some(true) {
+                        state
+                            .outbox_inflight
+                            .lock()
+                            .await
+                            .remove(&message.outbox_id);
+                        if message.event_type == "task.result" {
+                            state.hub.lock().await.tasks.remove(&message.entity_id);
+                        }
+                    } else {
+                        state
+                            .outbox_inflight
+                            .lock()
+                            .await
+                            .insert(message.outbox_id, true);
+                        let _ = storage
+                            .outbox()
+                            .record_failure(message.outbox_id, "outbox mark_sent failed")
+                            .await;
                     }
                 } else {
                     let _ = storage
@@ -478,11 +501,13 @@ fn start_outbox_worker(state: AppState) {
                         .record_failure(message.outbox_id, "outbox route unavailable")
                         .await;
                 }
-                state
-                    .outbox_inflight
-                    .lock()
-                    .await
-                    .remove(&message.outbox_id);
+                if !sent {
+                    state
+                        .outbox_inflight
+                        .lock()
+                        .await
+                        .remove(&message.outbox_id);
+                }
             }
         }
     });
@@ -939,7 +964,7 @@ async fn main() {
         enrollment_token: center.edge_enroll_token,
         client_id: center.security.client_id,
         client_secret: center.security.client_secret,
-        outbox_inflight: Arc::new(Mutex::new(HashSet::new())),
+        outbox_inflight: Arc::new(Mutex::new(HashMap::new())),
     };
     start_outbox_worker(state.clone());
     axum::serve(listener, router(state))

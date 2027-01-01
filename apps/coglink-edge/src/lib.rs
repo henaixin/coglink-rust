@@ -902,6 +902,94 @@ async fn execute_crip_request(
         .or_else(|| login_body.get("data").and_then(|value| value.get("token")))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| TaskError::Failed("CRIP login response did not contain a token".into()))?;
+    if op == Some("login") {
+        return Ok(serde_json::json!({
+            "op": "login",
+            "authenticated": true,
+            "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
+            "user_id": login_body.get("user_id").or_else(|| login_body.get("data").and_then(|value| value.get("user_id"))).cloned().unwrap_or(serde_json::Value::Null),
+            "expires_in": login_body.get("expires_in").cloned().unwrap_or(serde_json::Value::Null)
+        }));
+    }
+    if action == "crip_scan" {
+        let scan_paths = [
+            "/mc/install_app_config",
+            "/app/main-app/",
+            "/app/main-app/user/login",
+            "/app/main-app/static/js/app.js",
+        ];
+        let mut responses = Vec::new();
+        for scan_path in scan_paths {
+            let response = client
+                .get(format!("{base}{scan_path}"))
+                .bearer_auth(token)
+                .header("User-Agent", &user_agent)
+                .timeout(Duration::from_millis(timeout_ms))
+                .send()
+                .await
+                .map_err(|error| TaskError::Failed(format!("CRIP scan failed: {error}")))?;
+            responses.push((scan_path, response.text().await.unwrap_or_default()));
+        }
+        let app_config = responses
+            .first()
+            .map(|(_, body)| body.clone())
+            .unwrap_or_default();
+        return Ok(serde_json::json!({
+            "op": "scan",
+            "authenticated": true,
+            "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
+            "target_reason": "explicit",
+            "risk_level": "R0",
+            "apps": [],
+            "routes": [],
+            "routes_detail": responses.iter().map(|(path, body)| serde_json::json!({"path": path, "body": body})).collect::<Vec<_>>(),
+            "apis_detail": [],
+            "truncated": false,
+            "registry_error": if app_config.is_empty() { serde_json::Value::String("empty response".into()) } else { serde_json::Value::Null },
+            "login_page_error": null,
+            "platform_error_codes": []
+        }));
+    }
+    if op == Some("batch") {
+        let items = params
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| TaskError::InvalidParams("crip_call batch requires items".into()))?;
+        let mut executed = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let path = item
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| value.starts_with('/'))
+                .ok_or_else(|| {
+                    TaskError::InvalidParams("crip_call batch item requires path".into())
+                })?;
+            let method = item
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase()
+                .parse::<reqwest::Method>()
+                .map_err(|error| {
+                    TaskError::InvalidParams(format!("CRIP invalid batch method: {error}"))
+                })?;
+            let mut request = client
+                .request(method, format!("{base}{path}"))
+                .bearer_auth(token)
+                .timeout(Duration::from_millis(timeout_ms));
+            if let Some(body) = item.get("body") {
+                request = request.json(body);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|error| TaskError::Failed(format!("CRIP batch call failed: {error}")))?;
+            executed.push(serde_json::json!({"index": index, "ok": response.status().is_success(), "code": response.status().as_u16()}));
+        }
+        return Ok(
+            serde_json::json!({"op": "batch", "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "count": executed.len(), "items": executed}),
+        );
+    }
     let path = params
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -956,6 +1044,7 @@ fn sm2_encrypt_password(public_key: &str, password: &str) -> Result<String, Task
     let encrypted = EncryptingKey::new(public_key)
         .encrypt(&mut SysRng, password.as_bytes())
         .map_err(|_| TaskError::Failed("CRIP SM2 password encryption failed".into()))?;
+    let encrypted = encrypted.strip_prefix(&[0x04]).unwrap_or(&encrypted);
     Ok(STANDARD.encode(encrypted))
 }
 

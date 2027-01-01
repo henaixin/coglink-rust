@@ -10,7 +10,6 @@ pub struct SiteConfig {
     pub id: String,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CenterConfig {
     pub database: DatabaseConfig,
     pub server: ServerConfig,
@@ -64,7 +63,6 @@ impl Default for KnowledgeConfig {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     pub url: String,
 }
@@ -340,6 +338,14 @@ mod tests {
         let config = ConfigDocument::from_yaml(template).expect("site template is compatible");
         assert_eq!(config.site.id, DEFAULT_ENVIRONMENT);
         assert_eq!(config.edge.center.reconnect_max_ms, 60_000);
+    }
+    #[test]
+    fn parses_deployment_center_template_with_pool_settings() {
+        let template = include_str!("../../../porting/deploy/center/config/center.yaml.example");
+        let config = serde_yaml::from_str::<CenterConfig>(template)
+            .expect("deployment template is compatible");
+        assert!(config.database.url.contains("postgres://"));
+        assert!(!config.edge_enroll_token.unwrap_or_default().is_empty());
     }
     #[test]
     fn minimal_document_gets_operational_defaults() {

@@ -50,6 +50,9 @@ pub enum TaskEvent {
         outcome: TaskOutcome,
         message: String,
     },
+    FinishedWithData {
+        data: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,8 @@ pub enum SubmitError {
 pub enum TaskError {
     Cancelled,
     TimedOut,
+    InvalidParams(String),
+    Succeeded(serde_json::Value),
     Failed(String),
 }
 
@@ -270,6 +275,7 @@ async fn run_item(mut item: WorkItem) {
         Ok(Some(Ok(Ok(())))) => TaskEvent::Finished {
             outcome: TaskOutcome::Succeeded,
         },
+        Ok(Some(Ok(Err(TaskError::Succeeded(data))))) => TaskEvent::FinishedWithData { data },
         Ok(None) | Ok(Some(Ok(Err(TaskError::Cancelled)))) => TaskEvent::Finished {
             outcome: TaskOutcome::Cancelled,
         },
@@ -279,6 +285,10 @@ async fn run_item(mut item: WorkItem) {
         },
         Ok(Some(Ok(Err(TaskError::Failed(message))))) => TaskEvent::FinishedWithError {
             outcome: TaskOutcome::Failed,
+            message,
+        },
+        Ok(Some(Ok(Err(TaskError::InvalidParams(message))))) => TaskEvent::FinishedWithError {
+            outcome: TaskOutcome::NotExecuted,
             message,
         },
         Ok(Some(Err(_))) => TaskEvent::Finished {
@@ -342,6 +352,13 @@ pub fn task_result_from_event(
                 TaskError::Failed(message)
             },
         )),
+        TaskEvent::FinishedWithData { data } => Some(ResultMessage::new(
+            request_id,
+            task_id,
+            TaskOutcome::Succeeded,
+            Some(data),
+            None,
+        )),
         TaskEvent::Progress { .. } | TaskEvent::Heartbeat { .. } => None,
     }
 }
@@ -362,7 +379,9 @@ pub fn progress_message_from_event(
         TaskEvent::Heartbeat { elapsed_ms } => Some(coglink_protocol::ws::ProgressMessage::new(
             request_id, task_id, "running", elapsed_ms, None,
         )),
-        TaskEvent::Finished { .. } | TaskEvent::FinishedWithError { .. } => None,
+        TaskEvent::Finished { .. }
+        | TaskEvent::FinishedWithError { .. }
+        | TaskEvent::FinishedWithData { .. } => None,
     }
 }
 
@@ -410,6 +429,14 @@ pub fn result_for_task_error(
             TaskOutcome::Failed,
             ErrorCode::ETaskFailed,
             "task timed out".into(),
+        ),
+        TaskError::InvalidParams(message) => {
+            (TaskOutcome::NotExecuted, ErrorCode::EInvalidParams, message)
+        }
+        TaskError::Succeeded(_) => (
+            TaskOutcome::Succeeded,
+            ErrorCode::ETaskFailed,
+            String::new(),
         ),
         TaskError::Failed(message) => (TaskOutcome::Failed, ErrorCode::ETaskFailed, message),
     };

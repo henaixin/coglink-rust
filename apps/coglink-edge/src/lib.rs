@@ -409,10 +409,12 @@ impl EdgeTransport {
                     deadline: Duration::from_millis(task.deadline_ms.max(1)),
                     heartbeat_interval: Duration::from_millis(task.heartbeat_interval_ms),
                 };
-                let mut handle = match self
-                    .runner
-                    .submit(spec, execute_task(task.action, task.params))
-                {
+                let mut handle = match self.runner.submit(spec, async move {
+                    match execute_task(task.action, task.params).await {
+                        Ok(data) => Err(TaskError::Succeeded(data)),
+                        Err(error) => Err(error),
+                    }
+                }) {
                     Ok(handle) => handle,
                     Err(SubmitError::Busy) => {
                         return self
@@ -487,19 +489,22 @@ impl EdgeTransport {
     }
 }
 
-async fn execute_task(action: String, params: serde_json::Value) -> Result<(), TaskError> {
+async fn execute_task(
+    action: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, TaskError> {
     match action.as_str() {
         "tcp_probe" => {
             let host = params
                 .get("host")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| TaskError::Failed("tcp_probe requires host".into()))?;
+                .ok_or_else(|| TaskError::InvalidParams("tcp_probe requires host".into()))?;
             let port = params
                 .get("port")
                 .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| TaskError::Failed("tcp_probe requires port".into()))?;
+                .ok_or_else(|| TaskError::InvalidParams("tcp_probe requires port".into()))?;
             let port = u16::try_from(port)
-                .map_err(|_| TaskError::Failed("tcp_probe port is out of range".into()))?;
+                .map_err(|_| TaskError::InvalidParams("tcp_probe port is out of range".into()))?;
             tokio::time::timeout(
                 Duration::from_millis(
                     params
@@ -513,22 +518,24 @@ async fn execute_task(action: String, params: serde_json::Value) -> Result<(), T
             .await
             .map_err(|_| TaskError::TimedOut)?
             .map_err(|error| TaskError::Failed(format!("tcp_probe failed: {error}")))?;
-            Ok(())
+            Ok(serde_json::json!({"host": host, "port": port, "connected": true}))
         }
         "exec" => execute_local_command(&params).await,
         "ssh_exec" => execute_ssh_command(&params).await,
         "http_request" | "crip_scan" | "crip_call" => execute_http_request(&action, &params).await,
         "serial_exec" => execute_serial_command(&params).await,
-        _ => Err(TaskError::Failed(format!("unsupported action {action}"))),
+        _ => Err(TaskError::InvalidParams(format!(
+            "unsupported action {action}"
+        ))),
     }
 }
 
-async fn execute_local_command(params: &serde_json::Value) -> Result<(), TaskError> {
+async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json::Value, TaskError> {
     let command = params
         .get("command")
         .and_then(serde_json::Value::as_str)
         .filter(|command| !command.trim().is_empty())
-        .ok_or_else(|| TaskError::Failed("exec requires command".into()))?;
+        .ok_or_else(|| TaskError::InvalidParams("exec requires command".into()))?;
     let mut process = if params
         .get("shell")
         .and_then(serde_json::Value::as_bool)
@@ -541,10 +548,12 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<(), TaskErr
             .arg(command);
         process
     } else {
-        let mut words = command.split_whitespace();
+        let mut words = split_command_line(command)
+            .ok_or_else(|| TaskError::InvalidParams("exec command has invalid quoting".into()))?
+            .into_iter();
         let executable = words
             .next()
-            .ok_or_else(|| TaskError::Failed("exec command is empty".into()))?;
+            .ok_or_else(|| TaskError::InvalidParams("exec command is empty".into()))?;
         let mut process = tokio::process::Command::new(executable);
         process.args(words);
         process
@@ -552,70 +561,151 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<(), TaskErr
     if let Some(cwd) = params.get("cwd").and_then(serde_json::Value::as_str) {
         process.current_dir(cwd);
     }
-    let output = process
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(TaskError::Failed(format!(
-            "exec exited with {}",
-            output.status
-        )))
-    }
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(30_000)
+        .min(600_000);
+    let started = Instant::now();
+    let output = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        process.stdin(Stdio::null()).output(),
+    )
+    .await
+    .map_err(|_| TaskError::TimedOut)?
+    .map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?;
+    Ok(serde_json::json!({
+        "exit_code": output.status.code(),
+        "stdout": String::from_utf8_lossy(&output.stdout),
+        "stderr": String::from_utf8_lossy(&output.stderr),
+        "stdout_truncated": false,
+        "stderr_truncated": false,
+        "duration_ms": started.elapsed().as_millis(),
+        "timed_out": false
+    }))
 }
 
-async fn execute_ssh_command(params: &serde_json::Value) -> Result<(), TaskError> {
+fn split_command_line(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for character in command.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\\') {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            } else {
+                current.push(character);
+            }
+        } else if character == '\'' || character == '"' {
+            quote = Some(character);
+        } else if character.is_whitespace() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(character);
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    Some(words)
+}
+
+async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::Value, TaskError> {
     let host = params
         .get("host")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| TaskError::Failed("ssh_exec requires host".into()))?;
+        .ok_or_else(|| TaskError::InvalidParams("ssh_exec requires host".into()))?;
     let username = params
         .get("username")
         .or_else(|| params.get("user"))
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| TaskError::Failed("ssh_exec requires username".into()))?;
+        .ok_or_else(|| TaskError::InvalidParams("ssh_exec requires username".into()))?;
     let command = params
         .get("command")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| TaskError::Failed("ssh_exec requires command".into()))?;
+        .ok_or_else(|| TaskError::InvalidParams("ssh_exec requires command".into()))?;
     let port = params
         .get("port")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(22);
     let port = u16::try_from(port)
-        .map_err(|_| TaskError::Failed("ssh_exec port is out of range".into()))?;
-    let output = tokio::process::Command::new(
+        .map_err(|_| TaskError::InvalidParams("ssh_exec port is out of range".into()))?;
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(30_000)
+        .min(600_000);
+    let started = Instant::now();
+    let mut ssh_process = tokio::process::Command::new(
         std::env::var("COGLINK_SSH_BIN").unwrap_or_else(|_| "ssh".into()),
-    )
-    .args([
-        "-o",
-        "BatchMode=yes",
-        "-p",
-        &port.to_string(),
-        &format!("{username}@{host}"),
-        command,
-    ])
-    .stdin(Stdio::null())
-    .output()
-    .await
-    .map_err(|error| TaskError::Failed(format!("ssh_exec failed: {error}")))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(TaskError::Failed(format!(
-            "ssh_exec exited with {}",
-            output.status
-        )))
-    }
+    );
+    ssh_process
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-p",
+            &port.to_string(),
+            &format!("{username}@{host}"),
+            command,
+        ])
+        .stdin(Stdio::null());
+    let output = tokio::time::timeout(Duration::from_millis(timeout_ms), ssh_process.output())
+        .await
+        .map_err(|_| TaskError::TimedOut)?
+        .map_err(|error| TaskError::Failed(format!("ssh_exec failed: {error}")))?;
+    Ok(serde_json::json!({
+        "exit_code": output.status.code(),
+        "stdout": String::from_utf8_lossy(&output.stdout),
+        "stderr": String::from_utf8_lossy(&output.stderr),
+        "duration_ms": started.elapsed().as_millis(),
+        "timed_out": false,
+        "details": {"engine": "openssh", "password_channel": {"kind": "none"}}
+    }))
 }
 
-async fn execute_http_request(action: &str, params: &serde_json::Value) -> Result<(), TaskError> {
+async fn execute_http_request(
+    action: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, TaskError> {
+    if matches!(action, "crip_scan" | "crip_call") {
+        for field in ["username", "password"] {
+            if params
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+            {
+                return Err(TaskError::InvalidParams(format!(
+                    "{action} requires {field}"
+                )));
+            }
+        }
+        if action == "crip_call"
+            && params
+                .get("op")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+        {
+            return Err(TaskError::InvalidParams("crip_call requires op".into()));
+        }
+    }
     let explicit_url = params
         .get("url")
         .or_else(|| params.get("endpoint"))
@@ -642,26 +732,86 @@ async fn execute_http_request(action: &str, params: &serde_json::Value) -> Resul
     });
     let url = explicit_url
         .or(derived_url.as_deref())
-        .ok_or_else(|| TaskError::Failed(format!("{action} requires url or base_url")))?;
+        .ok_or_else(|| TaskError::InvalidParams(format!("{action} requires url or base_url")))?;
     let method = params
         .get("method")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("GET")
         .parse::<reqwest::Method>()
-        .map_err(|error| TaskError::Failed(format!("{action} invalid method: {error}")))?;
+        .map_err(|error| TaskError::InvalidParams(format!("{action} invalid method: {error}")))?;
     let client = reqwest::Client::new();
-    let mut request = client.request(method, url);
-    if let Some(body) = params.get("body") {
-        request = request.json(body);
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(30_000)
+        .min(120_000);
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(TaskError::InvalidParams(format!(
+            "{action} url must use http or https"
+        )));
     }
-    request
+    let mut request = client
+        .request(method, url)
+        .timeout(Duration::from_millis(timeout_ms));
+    if let Some(headers) = params.get("headers").and_then(serde_json::Value::as_object) {
+        for (name, value) in headers {
+            let value = value
+                .as_str()
+                .ok_or_else(|| TaskError::InvalidParams("headers values must be strings".into()))?;
+            request = request.header(name, value);
+        }
+    }
+    if let Some(body) = params.get("body") {
+        if let Some(body) = body.as_str() {
+            request = request.body(body.to_owned());
+        } else {
+            request = request.json(body);
+        }
+    }
+    let started = Instant::now();
+    let response = request
         .send()
         .await
         .map_err(|error| TaskError::Failed(format!("{action} failed: {error}")))?;
-    Ok(())
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                serde_json::Value::String(value.to_str().unwrap_or_default().to_owned()),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| TaskError::Failed(format!("{action} response failed: {error}")))?;
+    Ok(
+        serde_json::json!({"status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()}),
+    )
 }
 
-async fn execute_serial_command(params: &serde_json::Value) -> Result<(), TaskError> {
+async fn execute_serial_command(
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, TaskError> {
+    if params
+        .get("target")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        return Err(TaskError::InvalidParams(
+            "serial_exec requires target".into(),
+        ));
+    }
+    let op = params
+        .get("op")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("exec");
+    if !matches!(op, "exec" | "list" | "write") {
+        return Err(TaskError::InvalidParams("serial_exec op is invalid".into()));
+    }
     let port = params
         .get("port")
         .and_then(serde_json::Value::as_str)
@@ -677,15 +827,18 @@ async fn execute_serial_command(params: &serde_json::Value) -> Result<(), TaskEr
         .unwrap_or("")
         .as_bytes()
         .to_vec();
+    let bytes_written = input.len();
     let params =
         coglink_actions::parse_serial_params(port, u32::try_from(baud).unwrap_or(0), &input)
-            .map_err(|error| TaskError::Failed(error.to_string()))?;
+            .map_err(|error| TaskError::InvalidParams(error.to_string()))?;
     let executable = std::env::var("COGLINK_PLINK_BIN").unwrap_or_else(|_| "plink.exe".into());
     tokio::task::spawn_blocking(move || coglink_actions::execute_serial(executable, &params))
         .await
         .map_err(|error| TaskError::Failed(format!("serial_exec worker failed: {error}")))?
         .map_err(|error| TaskError::Failed(error.to_string()))?;
-    Ok(())
+    Ok(
+        serde_json::json!({"bytes_written": bytes_written, "rx_hex": "", "rx_text": "", "matched": false, "truncated": false}),
+    )
 }
 
 fn frame_type(frame: &serde_json::Value) -> Result<WsMessageType, EdgeTransportError> {
@@ -781,12 +934,26 @@ mod tests {
 
     #[tokio::test]
     async fn executes_local_exec_action() {
-        execute_task(
+        let result = execute_task(
             "exec".into(),
             serde_json::json!({"command": "printf coglink", "shell": true}),
         )
         .await
         .unwrap();
+        assert_eq!(result["stdout"], "coglink");
+        assert_eq!(result["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_action_parameters_with_invalid_params() {
+        assert!(matches!(
+            execute_task("exec".into(), serde_json::json!({})).await,
+            Err(TaskError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            execute_task("crip_call".into(), serde_json::json!({})).await,
+            Err(TaskError::InvalidParams(_))
+        ));
     }
 
     #[tokio::test]

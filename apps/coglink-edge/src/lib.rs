@@ -1023,11 +1023,61 @@ async fn execute_crip_request(
         }));
     }
     if call_risk == Some("R2") {
+        let unverified_fields = params
+            .get("body")
+            .and_then(serde_json::Value::as_object)
+            .map(|body| {
+                body.keys()
+                    .filter(|key| {
+                        matches!(key.as_str(), "camera_type" | "camera_types" | "confidence")
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !unverified_fields.is_empty()
+            && params
+                .get("acknowledge_unverified")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        {
+            return Err(TaskError::InvalidParams(format!(
+                "unverified fields require acknowledge_unverified=true: {}",
+                unverified_fields.join(", ")
+            )));
+        }
         let supplied = params
             .get("confirm_token")
             .and_then(serde_json::Value::as_str);
         if supplied.is_none() {
             let token = confirmation_token(params);
+            let unverified_fields = params
+                .get("body")
+                .and_then(serde_json::Value::as_object)
+                .map(|body| {
+                    body.keys()
+                        .filter(|key| {
+                            matches!(key.as_str(), "camera_type" | "camera_types" | "confidence")
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if !unverified_fields.is_empty()
+                && params
+                    .get("acknowledge_unverified")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+            {
+                return Err(TaskError::InvalidParams(format!(
+                    "unverified fields require acknowledge_unverified=true: {}",
+                    unverified_fields.join(", ")
+                )));
+            }
+            let body = params
+                .get("body")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
             return Ok(serde_json::json!({
                 "op": "call",
                 "authenticated": true,
@@ -1037,14 +1087,13 @@ async fn execute_crip_request(
                 "plan": {
                     "method": call_method,
                     "path": call_path.unwrap_or("/"),
-                    "body": params.get("body").cloned().unwrap_or(serde_json::Value::Null),
+                    "body": body,
                     "before": null,
                     "before_source": "unavailable",
-                    "before_read_at": null,
-                    "impact": {"risk_level": "R2"},
-                    "unverified_fields": [],
+                    "before_read_at": rfc3339_now(),
+                    "impact": [format!("will execute {} {}", call_method, call_path.unwrap_or("/")), format!("execution location: {}", params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"))],
+                    "unverified_fields": unverified_fields,
                     "before_source_detail": {"path": call_path.unwrap_or("/"), "reason": "no_reader"},
-                    "confirmation_required": true
                 },
                 "confirm_token": token
             }));
@@ -1364,30 +1413,45 @@ async fn execute_crip_request(
         })
         .collect::<serde_json::Map<_, _>>();
     let body = response.text().await.unwrap_or_default();
+    let r2_after = if call_risk == Some("R2") {
+        let response = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(token)
+            .header("User-Agent", &user_agent)
+            .query(&[("page_size", "200")])
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await
+            .map_err(|error| {
+                TaskError::Failed(format!("CRIP confirmation readback failed: {error}"))
+            })?;
+        let text = response.text().await.unwrap_or_default();
+        Some(
+            serde_json::from_str::<serde_json::Value>(&text)
+                .unwrap_or(serde_json::Value::String(text)),
+        )
+    } else {
+        None
+    };
     let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "risk_level": call_risk.unwrap_or("R0"), "status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
     if call_risk == Some("R2") {
         let token = params
             .get("confirm_token")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         result["before"] = serde_json::Value::Null;
-        result["after"] = serde_json::Value::Null;
+        result["after"] = r2_after.unwrap_or(serde_json::Value::Null);
         result["before_source"] = serde_json::Value::String("unavailable".into());
         result["before_source_detail"] = serde_json::json!({"path": path, "reason": "no_reader"});
         result["verified"] = serde_json::Value::Null;
         result["verify_reason"] = serde_json::Value::String("no_readback_path".into());
-        result["verify_hint"] = serde_json::Value::String(
-            "No compatible readback endpoint is configured for this path".into(),
-        );
+        result["verify_hint"] =
+            serde_json::Value::String("该写路径未收录回读接口，必须人工核对写入结果".into());
         result["unverified_fields"] = serde_json::json!([]);
         result["confirmation"] = serde_json::json!({
             "token_sha256_prefix": confirmation_token_prefix(token),
-            "issued_at": confirmation_issued_at(token),
-            "used_at": now
+            "issued_at": confirmation_issued_at(token).map(rfc3339_from_secs),
+            "used_at": rfc3339_now()
         });
     }
     if action == "crip_scan" {
@@ -1694,6 +1758,15 @@ fn valid_confirmation_token(params: &serde_json::Value, token: &str) -> bool {
 
 fn confirmation_issued_at(token: &str) -> Option<u64> {
     token.split(':').next()?.parse().ok()
+}
+
+fn rfc3339_from_secs(seconds: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + Duration::from_secs(seconds))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn rfc3339_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn confirmation_token_prefix(token: &str) -> String {

@@ -22,6 +22,14 @@ pub fn render_config(
         return Err(ConfigError::MissingSecret("CONFIG"));
     }
     let mut document = ConfigDocument::from_yaml(config)?;
+    if matches!(component, Component::Center) {
+        document.center.edge_enroll_token = edge_enroll
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        document.center.security.client_id = std::env::var("COGLINK_CLIENT_ID").unwrap_or_default();
+        document.center.security.client_secret =
+            std::env::var("COGLINK_CLIENT_SECRET").unwrap_or_default();
+    }
     if matches!(component, Component::Edge) {
         document.edge.tokens = EdgeTokens {
             edge_enroll: Some(

@@ -20,16 +20,24 @@ pub struct CenterConfig {
     pub knowledge: KnowledgeConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_enroll_token: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CenterSecurityConfig {
     pub session_secret: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
 }
 impl Default for CenterSecurityConfig {
     fn default() -> Self {
         Self {
             session_secret: "change-me".into(),
+            client_id: String::new(),
+            client_secret: String::new(),
         }
     }
 }
@@ -224,6 +232,8 @@ impl ConfigDocument {
                 },
                 security: CenterSecurityConfig {
                     session_secret: "change-me".into(),
+                    client_id: String::new(),
+                    client_secret: String::new(),
                 },
                 knowledge: KnowledgeConfig {
                     embedding_model: "coglink-embedding".into(),
@@ -234,6 +244,7 @@ impl ConfigDocument {
                     tokenizer_version: "fts5-cjk-v1".into(),
                 },
                 ca_pem: None,
+                edge_enroll_token: None,
             },
             client: ClientConfig {
                 center: ClientCenterConfig {

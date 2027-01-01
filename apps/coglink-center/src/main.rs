@@ -10,19 +10,40 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use coglink_config::{CenterConfig, ConfigDocument, RuntimeConfig};
 use coglink_kb_center::CenterKnowledge;
-use coglink_protocol::ws::{PingMessage, PongMessage, RegisterMessage, RegisteredMessage};
+use coglink_protocol::ws::{
+    ConnectRequestMessage, ControlMessage, PingMessage, PongMessage, RegisterMessage,
+    RegisteredMessage, ResultMessage, TaskMessage, WsRole,
+};
 use coglink_protocol::{QueryEmbeddingRequest, QueryEmbeddingResponse, ServiceIdentity};
 use coglink_storage_pg::PgStorage;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Duration, timeout};
+
+type Outgoing = mpsc::UnboundedSender<Message>;
+
+#[derive(Default)]
+struct Hub {
+    edges: HashMap<String, Outgoing>,
+    clients: HashMap<String, Outgoing>,
+    connections: HashMap<String, String>,
+    tasks: HashMap<String, (Outgoing, String)>,
+}
 
 #[derive(Clone)]
 struct AppState {
     embedding: EmbeddingSettings,
     knowledge: Option<CenterKnowledge>,
     storage: Option<PgStorage>,
+    hub: Arc<Mutex<Hub>>,
+    enrollment_token: Option<String>,
+    client_id: String,
+    client_secret: String,
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -30,22 +51,40 @@ async fn healthz() -> Json<serde_json::Value> {
 }
 
 async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
-    if state.knowledge.is_some() {
-        Ok(Json(json!({"status": "ready"})))
-    } else {
-        Err(StatusCode::SERVICE_UNAVAILABLE)
+    let Some(storage) = state.storage else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    match timeout(
+        Duration::from_secs(1),
+        sqlx::query("SELECT 1").execute(storage.pool()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(Json(json!({"status": "ready"}))),
+        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
 
 async fn websocket(
     upgrade: WebSocketUpgrade,
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
 ) -> impl axum::response::IntoResponse {
-    upgrade.on_upgrade(handle_websocket)
+    upgrade.on_upgrade(move |socket| handle_websocket(socket, state, None))
 }
 
-async fn handle_websocket(mut socket: WebSocket) {
-    while let Some(Ok(Message::Text(text))) = socket.next().await {
+async fn handle_websocket(socket: WebSocket, state: AppState, _expected_role: Option<WsRole>) {
+    let (mut sink, mut stream) = socket.split();
+    let (outgoing, mut messages) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(message) = messages.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut role = None;
+    let mut entity_id = String::new();
+    while let Some(Ok(Message::Text(text))) = stream.next().await {
         let value: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
             Err(_) => continue,
@@ -58,18 +97,41 @@ async fn handle_websocket(mut socket: WebSocket) {
                 let Ok(request) = serde_json::from_value::<RegisterMessage>(value) else {
                     continue;
                 };
+                let authenticated = authenticate(&state, &request).await;
                 let response = RegisteredMessage::new(
                     request.request_id,
-                    true,
+                    authenticated,
                     coglink_protocol::ws::PROTOCOL_VERSION,
                     chrono::Utc::now().to_rfc3339(),
                     Some(30_000),
-                    None,
+                    (!authenticated).then(|| {
+                        coglink_protocol::ErrorObject::new(
+                            coglink_protocol::ErrorCode::EEdgeToken,
+                            "registration credentials were rejected",
+                            coglink_protocol::ErrorSource::Center,
+                            "",
+                        )
+                    }),
                 );
                 let Ok(payload) = serde_json::to_string(&response) else {
                     break;
                 };
-                if socket.send(Message::Text(payload.into())).await.is_err() {
+                if outgoing.send(Message::Text(payload.into())).is_err() {
+                    break;
+                }
+                if authenticated {
+                    role = Some(request.role);
+                    entity_id = request.entity_id;
+                    let mut hub = state.hub.lock().await;
+                    match request.role {
+                        WsRole::Edge => {
+                            hub.edges.insert(entity_id.clone(), outgoing.clone());
+                        }
+                        WsRole::Client => {
+                            hub.clients.insert(entity_id.clone(), outgoing.clone());
+                        }
+                    }
+                } else {
                     break;
                 }
             }
@@ -81,25 +143,129 @@ async fn handle_websocket(mut socket: WebSocket) {
                 let Ok(payload) = serde_json::to_string(&response) else {
                     break;
                 };
-                if socket.send(Message::Text(payload.into())).await.is_err() {
+                if outgoing.send(Message::Text(payload.into())).is_err() {
                     break;
                 }
             }
             _ => {
-                if kind == "connect_request" {
-                    let request_id = value.get("request_id").cloned().unwrap_or(json!(""));
-                    let response = json!({"type":"connect_response","request_id":request_id,"conn_id":value.get("conn_id"),"ok":true});
-                    if socket
-                        .send(Message::Text(response.to_string().into()))
+                if role.is_none() {
+                    continue;
+                }
+                if kind == "connect_request" && role == Some(WsRole::Client) {
+                    let Ok(request) = serde_json::from_value::<ConnectRequestMessage>(value) else {
+                        continue;
+                    };
+                    let edge = state
+                        .hub
+                        .lock()
                         .await
+                        .edges
+                        .get(&request.device_id)
+                        .cloned();
+                    let valid = edge.is_some()
+                        && valid_device(&state, &request.device_id, request.password.exposed())
+                            .await;
+                    let response = json!({"type":"connect_response","request_id":request.request_id,"conn_id":request.conn_id,"ok":valid,"error":(!valid).then(|| json!({"code":"E_DEVICE_NOT_FOUND","message":"device credentials rejected","retryable":false}))});
+                    if outgoing
+                        .send(Message::Text(response.to_string().into()))
                         .is_err()
                     {
                         break;
+                    }
+                    if valid {
+                        state
+                            .hub
+                            .lock()
+                            .await
+                            .connections
+                            .insert(request.conn_id, request.device_id);
+                    }
+                } else if kind == "task" && role == Some(WsRole::Client) {
+                    let Ok(task) = serde_json::from_value::<TaskMessage>(value) else {
+                        continue;
+                    };
+                    let edge_id = state
+                        .hub
+                        .lock()
+                        .await
+                        .connections
+                        .get(&task.conn_id)
+                        .cloned();
+                    if let Some(edge_id) = edge_id
+                        && let Some(edge) = state.hub.lock().await.edges.get(&edge_id).cloned()
+                    {
+                        state
+                            .hub
+                            .lock()
+                            .await
+                            .tasks
+                            .insert(task.task_id.clone(), (outgoing.clone(), edge_id));
+                        let _ =
+                            edge.send(Message::Text(serde_json::to_string(&task).unwrap().into()));
+                    }
+                } else if kind == "control" && role == Some(WsRole::Client) {
+                    let Ok(control) = serde_json::from_value::<ControlMessage>(value) else {
+                        continue;
+                    };
+                    if let Some((_, edge_id)) =
+                        state.hub.lock().await.tasks.get(&control.task_id).cloned()
+                        && let Some(edge) = state.hub.lock().await.edges.get(&edge_id).cloned()
+                    {
+                        let _ = edge.send(Message::Text(
+                            serde_json::to_string(&control).unwrap().into(),
+                        ));
+                    }
+                } else if kind == "result" && role == Some(WsRole::Edge) {
+                    let Ok(result) = serde_json::from_value::<ResultMessage>(value) else {
+                        continue;
+                    };
+                    if let Some((client, _)) = state.hub.lock().await.tasks.remove(&result.task_id)
+                    {
+                        let _ = client.send(Message::Text(
+                            serde_json::to_string(&result).unwrap().into(),
+                        ));
                     }
                 }
             }
         }
     }
+    let mut hub = state.hub.lock().await;
+    match role {
+        Some(WsRole::Edge) => {
+            hub.edges.remove(&entity_id);
+        }
+        Some(WsRole::Client) => {
+            hub.clients.remove(&entity_id);
+        }
+        None => {}
+    }
+}
+
+async fn authenticate(state: &AppState, request: &RegisterMessage) -> bool {
+    match request.role {
+        WsRole::Client => {
+            !state.client_id.is_empty()
+                && request.entity_id == state.client_id
+                && request.secret.exposed() == state.client_secret
+        }
+        WsRole::Edge => valid_device(state, &request.entity_id, request.secret.exposed()).await,
+    }
+}
+
+async fn valid_device(state: &AppState, device_id: &str, secret: &str) -> bool {
+    let Some(storage) = &state.storage else {
+        return false;
+    };
+    let hash = hash_secret(secret);
+    sqlx::query_scalar::<_, bool>("SELECT enabled FROM forward.principal WHERE entity_id = $1 AND secret_hash = $2 AND role = 'edge'")
+        .bind(device_id).bind(hash).fetch_optional(storage.pool()).await.ok().flatten().unwrap_or(false)
+}
+
+fn hash_secret(secret: &str) -> String {
+    Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +342,7 @@ struct EnrollmentRequest {
 }
 
 async fn enroll(
+    State(state): State<AppState>,
     Json(request): Json<EnrollmentRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     if request.token.trim().is_empty() || request.device_name.trim().is_empty() {
@@ -184,8 +351,34 @@ async fn enroll(
             Json(json!({"error": "token and device_name are required"})),
         ));
     }
+    if state.enrollment_token.as_deref() != Some(request.token.as_str()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "enrollment token rejected"})),
+        ));
+    }
     let device_secret = uuid::Uuid::new_v4().to_string();
     let device_id = uuid::Uuid::new_v4().to_string();
+    let Some(storage) = state.storage else {
+        return Err(service_unavailable("storage is unavailable"));
+    };
+    let enroll_id = uuid::Uuid::new_v4().to_string();
+    let insert = sqlx::query("INSERT INTO forward.principal (principal_id, role, entity_id, device_code, name, secret_hash) VALUES ($1, 'edge', $2, $3, $3, $4)")
+        .bind(&device_id)
+        .bind(&device_id)
+        .bind(&request.device_name)
+        .bind(hash_secret(&device_secret))
+        .execute(storage.pool())
+        .await;
+    if let Err(error) = insert {
+        return Err(storage_error(error));
+    }
+    let _ = sqlx::query("INSERT INTO forward.edge_enroll_event (event_id, device_id, result, event_type, payload) VALUES ($1, $2, 'succeeded', 'enroll', $3)")
+        .bind(enroll_id)
+        .bind(&device_id)
+        .bind(json!({"device_name": request.device_name}))
+        .execute(storage.pool())
+        .await;
     Ok(Json(json!({
         "device_id": device_id,
         "device_code": request.device_name,
@@ -400,6 +593,10 @@ async fn main() {
             embedding: settings,
             knowledge,
             storage,
+            hub: Arc::new(Mutex::new(Hub::default())),
+            enrollment_token: center.edge_enroll_token,
+            client_id: center.security.client_id,
+            client_secret: center.security.client_secret,
         }),
     )
     .await

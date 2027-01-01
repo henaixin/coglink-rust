@@ -155,7 +155,7 @@ impl ClientRuntime {
             "ljb_disconnect" => self.disconnect(arguments).await,
             "ljb_devices" => self.devices(arguments).await,
             "ljb_call" => self.remote_call(arguments).await,
-            _ => unavailable("unknown tool"),
+            _ => invalid_params("unknown tool"),
         }
     }
 
@@ -1398,7 +1398,11 @@ fn error_with_details(code: ErrorCode, message: &str, details: Value) -> Value {
     serde_json::to_value(error).unwrap()
 }
 fn map_http_error(error: reqwest::Error) -> Value {
-    if error.status() == Some(reqwest::StatusCode::FORBIDDEN) {
+    if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+        error_result(ErrorCode::ENotFound, "submission not found")
+    } else if error.status() == Some(reqwest::StatusCode::FORBIDDEN)
+        || error.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
+    {
         error_result(ErrorCode::EAuthForbidden, "Center rejected the request")
     } else {
         unavailable(error.to_string())

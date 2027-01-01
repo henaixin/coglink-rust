@@ -5,7 +5,10 @@ use coglink_protocol::ws::{
     ProgressMessage, RegisterMessage, RegisteredMessage, ResultMessage, TaskMessage, WsMessageType,
 };
 use coglink_protocol::{ErrorCode, ErrorObject, ErrorSource, TaskOutcome, WsRole};
-use coglink_runner::{TaskError, lane_for_action, result_for_task_error};
+use coglink_runner::{
+    Runner, SubmitError, TaskError, TaskSpec, lane_for_action, progress_message_from_event,
+    task_result_from_event, unsupported_task_result,
+};
 use futures_util::{SinkExt, StreamExt};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -187,6 +190,7 @@ pub struct EdgeTransport {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     >,
+    runner: Runner,
 }
 
 impl EdgeTransport {
@@ -196,7 +200,11 @@ impl EdgeTransport {
             .map_err(|_| EdgeTransportError::Timeout)?
             .map_err(|error| EdgeTransportError::Connect(error.to_string()))?;
         let (writer, reader) = stream.split();
-        let mut transport = Self { writer, reader };
+        let mut transport = Self {
+            writer,
+            reader,
+            runner: Runner::new(8, 32, 8, 2),
+        };
         let register = session.begin_register();
         transport.send_json(&register).await?;
         loop {
@@ -304,16 +312,51 @@ impl EdgeTransport {
                     None,
                 );
                 self.send_json(&progress).await?;
-                let result = if lane_for_action(&task.action).is_some() {
-                    result_for_task_error(
-                        task.request_id,
-                        task.task_id,
-                        TaskError::Failed("action dispatcher is not registered".into()),
-                    )
-                } else {
-                    unsupported_task_result(&task)
+                let Some(lane) = lane_for_action(&task.action) else {
+                    return self
+                        .send_json(&unsupported_task_result(
+                            task.request_id,
+                            task.task_id,
+                            task.action,
+                        ))
+                        .await;
                 };
-                self.send_json(&result).await
+                let spec = TaskSpec {
+                    task_id: task.task_id.clone(),
+                    lane,
+                    deadline: Duration::from_millis(task.deadline_ms.max(1)),
+                    heartbeat_interval: Duration::from_millis(task.heartbeat_interval_ms),
+                };
+                let mut handle = match self
+                    .runner
+                    .submit(spec, execute_task(task.action, task.params))
+                {
+                    Ok(handle) => handle,
+                    Err(SubmitError::Busy) => {
+                        return self
+                            .send_json(&Runner::busy_result(task.request_id, task.task_id))
+                            .await;
+                    }
+                    Err(SubmitError::Closed) => {
+                        return Err(EdgeTransportError::Protocol("runner is closed".into()));
+                    }
+                };
+                while let Some(event) = handle.recv().await {
+                    if let Some(progress) = progress_message_from_event(
+                        task.request_id.clone(),
+                        task.task_id.clone(),
+                        event.clone(),
+                    ) {
+                        self.send_json(&progress).await?;
+                    }
+                    if let Some(result) =
+                        task_result_from_event(task.request_id.clone(), task.task_id.clone(), event)
+                    {
+                        self.send_json(&result).await?;
+                        break;
+                    }
+                }
+                Ok(())
             }
             WsMessageType::Control => {
                 let control: ControlMessage = serde_json::from_str(text)
@@ -353,19 +396,28 @@ impl EdgeTransport {
     }
 }
 
-fn unsupported_task_result(task: &TaskMessage) -> ResultMessage {
-    ResultMessage::new(
-        task.request_id.clone(),
-        task.task_id.clone(),
-        TaskOutcome::NotExecuted,
-        None,
-        Some(ErrorObject::new(
-            ErrorCode::ETaskNotStarted,
-            format!("unsupported action {}", task.action),
-            ErrorSource::EdgeAgent,
-            task.request_id.clone(),
-        )),
+async fn execute_task(action: String, params: serde_json::Value) -> Result<(), TaskError> {
+    if action != "tcp_probe" {
+        return Err(TaskError::Failed(format!("action {action} is unavailable")));
+    }
+    let host = params
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| TaskError::Failed("tcp_probe requires host".into()))?;
+    let port = params
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| TaskError::Failed("tcp_probe requires port".into()))?;
+    let port = u16::try_from(port)
+        .map_err(|_| TaskError::Failed("tcp_probe port is out of range".into()))?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host, port)),
     )
+    .await
+    .map_err(|_| TaskError::TimedOut)?
+    .map_err(|error| TaskError::Failed(format!("tcp_probe failed: {error}")))?;
+    Ok(())
 }
 
 fn frame_type(frame: &serde_json::Value) -> Result<WsMessageType, EdgeTransportError> {

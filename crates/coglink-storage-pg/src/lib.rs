@@ -236,7 +236,7 @@ impl OutboxRepository<'_> {
     pub async fn pending(&self, limit: i64) -> Result<Vec<OutboxMessage>, sqlx::Error> {
         sqlx::query_as::<_, OutboxMessage>(
             "SELECT * FROM forward.websocket_outbox
-             WHERE sent_at IS NULL ORDER BY created_at, outbox_id LIMIT $1",
+             WHERE sent_at IS NULL ORDER BY retry_count, created_at, outbox_id LIMIT $1",
         )
         .bind(limit)
         .fetch_all(self.pool)

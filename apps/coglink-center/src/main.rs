@@ -21,7 +21,10 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Duration, timeout};
 
@@ -57,6 +60,7 @@ struct AppState {
     enrollment_token: Option<String>,
     client_id: String,
     client_secret: String,
+    outbox_inflight: Arc<Mutex<HashSet<i64>>>,
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -224,9 +228,11 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                         continue;
                     };
                     let edge = state.hub.lock().await.edges.get(&route.edge_id).cloned();
-                    if let Some(edge) = edge {
-                        if let Err(error) = persist_task(&state, &task, &route.edge_id).await {
-                            let duplicate = error.to_string() == "duplicate task_id";
+                    if edge.is_some() {
+                        if let Err(error) =
+                            persist_task(&state, &task, &route.edge_id, &entity_id).await
+                        {
+                            let duplicate = error.to_string().contains("duplicate task_id");
                             let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":task.request_id,"error":{"code":if duplicate { "E_INVALID_PARAMS" } else { "E_UNAVAILABLE" },"message":if duplicate { "duplicate task_id" } else { "task persistence failed" },"retryable":!duplicate}}).to_string().into()));
                             continue;
                         }
@@ -239,12 +245,6 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                             },
                         );
                         schedule_timeout(&state, &task).await;
-                        if edge
-                            .send(Message::Text(serde_json::to_string(&task).unwrap().into()))
-                            .is_ok()
-                        {
-                            mark_outbox_sent(&state, "task.dispatch", &task.task_id).await;
-                        }
                     }
                 } else if kind == "control" && role == Some(WsRole::Client) {
                     let Ok(control) = serde_json::from_value::<ControlMessage>(value) else {
@@ -269,18 +269,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     };
                     let route = state.hub.lock().await.tasks.get(&result.task_id).cloned();
                     if let Some(route) = route.filter(|route| route.edge_id == entity_id) {
-                        if finish_task(&state, &result).await.is_ok() {
-                            state.hub.lock().await.tasks.remove(&result.task_id);
-                            if route
-                                .client
-                                .send(Message::Text(
-                                    serde_json::to_string(&result).unwrap().into(),
-                                ))
-                                .is_ok()
-                            {
-                                mark_outbox_sent(&state, "task.result", &result.task_id).await;
-                            }
-                        } else {
+                        if finish_task(&state, &result).await.is_err() {
                             let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task result persistence failed","retryable":true}}).to_string().into()));
                         }
                     }
@@ -358,14 +347,15 @@ async fn persist_task(
     state: &AppState,
     task: &TaskMessage,
     edge_id: &str,
+    client_id: &str,
 ) -> Result<(), sqlx::Error> {
     let Some(storage) = &state.storage else {
         return Err(sqlx::Error::PoolClosed);
     };
     let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(task.deadline_ms as i64);
     let mut transaction = storage.pool().begin().await?;
-    let task_insert = sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5) ON CONFLICT (task_id) DO NOTHING")
-        .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(deadline)
+    let task_insert = sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, client_id, conn_id, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5, $6, $7) ON CONFLICT (task_id) DO NOTHING")
+        .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(client_id).bind(&task.conn_id).bind(deadline)
         .execute(&mut *transaction).await?;
     if task_insert.rows_affected() == 0 {
         return Err(sqlx::Error::Protocol("duplicate task_id".into()));
@@ -400,6 +390,15 @@ fn start_outbox_worker(state: AppState) {
                 continue;
             };
             for message in messages {
+                if message.retry_count >= 10 {
+                    continue;
+                }
+                {
+                    let mut inflight = state.outbox_inflight.lock().await;
+                    if !inflight.insert(message.outbox_id) {
+                        continue;
+                    }
+                }
                 let route = state
                     .hub
                     .lock()
@@ -409,16 +408,24 @@ fn start_outbox_worker(state: AppState) {
                     .cloned();
                 let sent = match message.event_type.as_str() {
                     "task.dispatch" => {
+                        let task = serde_json::from_value::<TaskMessage>(message.payload.clone());
+                        let edge_id = if let Some(route) = &route {
+                            Some(route.edge_id.clone())
+                        } else {
+                            sqlx::query_scalar::<_, String>(
+                                "SELECT principal_id FROM forward.task WHERE task_id = $1",
+                            )
+                            .bind(&message.entity_id)
+                            .fetch_optional(storage.pool())
+                            .await
+                            .ok()
+                            .flatten()
+                        };
                         let edge = {
                             let hub = state.hub.lock().await;
-                            route
-                                .as_ref()
-                                .and_then(|route| hub.edges.get(&route.edge_id).cloned())
+                            edge_id.as_ref().and_then(|id| hub.edges.get(id).cloned())
                         };
-                        match (
-                            edge,
-                            serde_json::from_value::<TaskMessage>(message.payload.clone()),
-                        ) {
+                        match (edge, task) {
                             (Some(edge), Ok(task)) => edge
                                 .send(Message::Text(serde_json::to_string(&task).unwrap().into()))
                                 .is_ok(),
@@ -426,12 +433,31 @@ fn start_outbox_worker(state: AppState) {
                         }
                     }
                     "task.result" => {
+                        let client_id = if route.is_some() {
+                            None
+                        } else {
+                            sqlx::query_scalar::<_, String>(
+                                "SELECT client_id FROM forward.task WHERE task_id = $1",
+                            )
+                            .bind(&message.entity_id)
+                            .fetch_optional(storage.pool())
+                            .await
+                            .ok()
+                            .flatten()
+                        };
+                        let client = if let Some(route) = &route {
+                            Some(route.client.clone())
+                        } else {
+                            let hub = state.hub.lock().await;
+                            client_id
+                                .as_ref()
+                                .and_then(|id| hub.clients.get(id).cloned())
+                        };
                         match (
-                            route,
+                            client,
                             serde_json::from_value::<ResultMessage>(message.payload.clone()),
                         ) {
-                            (Some(route), Ok(result)) => route
-                                .client
+                            (Some(client), Ok(result)) => client
                                 .send(Message::Text(
                                     serde_json::to_string(&result).unwrap().into(),
                                 ))
@@ -443,12 +469,20 @@ fn start_outbox_worker(state: AppState) {
                 };
                 if sent {
                     let _ = storage.outbox().mark_sent(message.outbox_id).await;
+                    if message.event_type == "task.result" {
+                        state.hub.lock().await.tasks.remove(&message.entity_id);
+                    }
                 } else {
                     let _ = storage
                         .outbox()
                         .record_failure(message.outbox_id, "outbox route unavailable")
                         .await;
                 }
+                state
+                    .outbox_inflight
+                    .lock()
+                    .await
+                    .remove(&message.outbox_id);
             }
         }
     });
@@ -905,6 +939,7 @@ async fn main() {
         enrollment_token: center.edge_enroll_token,
         client_id: center.security.client_id,
         client_secret: center.security.client_secret,
+        outbox_inflight: Arc::new(Mutex::new(HashSet::new())),
     };
     start_outbox_worker(state.clone());
     axum::serve(listener, router(state))

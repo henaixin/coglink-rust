@@ -910,6 +910,8 @@ async fn execute_http_request(
             .as_object()
             .ok_or_else(|| TaskError::InvalidParams("headers must be an object".into()))?;
         for (name, value) in headers {
+            reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| TaskError::InvalidParams(format!("invalid header name: {name}")))?;
             let value = value
                 .as_str()
                 .ok_or_else(|| TaskError::InvalidParams("headers values must be strings".into()))?;
@@ -993,6 +995,11 @@ async fn execute_serial_command(
             "ports": [],
             "allow_configured": false
         }));
+    }
+    if std::env::var("COGLINK_SERIAL_ALLOW").is_err() {
+        return Err(TaskError::InvalidParams(
+            "serial_exec serial.allow is not configured".into(),
+        ));
     }
     let port = params
         .get("port")

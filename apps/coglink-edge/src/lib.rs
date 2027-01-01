@@ -1042,7 +1042,7 @@ async fn execute_crip_request(
                 != Some(true)
         {
             return Err(TaskError::InvalidParams(format!(
-                "未验证字段需要 acknowledge_unverified=true：{}",
+                "crip_call 参数非法：未验证字段需要 acknowledge_unverified=true：{}",
                 unverified_fields.join(", ")
             )));
         }
@@ -1070,7 +1070,7 @@ async fn execute_crip_request(
                     != Some(true)
             {
                 return Err(TaskError::InvalidParams(format!(
-                    "未验证字段需要 acknowledge_unverified=true：{}",
+                    "crip_call 参数非法：未验证字段需要 acknowledge_unverified=true：{}",
                     unverified_fields.join(", ")
                 )));
             }
@@ -1085,11 +1085,11 @@ async fn execute_crip_request(
             )];
             if let Some(body_object) = body.as_object() {
                 if !body_object.is_empty() {
-                    impact.push(format!(
-                        "将写入 {} 个字段：{}",
-                        body_object.len(),
-                        body_object.keys().cloned().collect::<Vec<_>>().join(", ")
-                    ));
+                    impact.push(format!("将写入 {} 个字段：{}", body_object.len(), {
+                        let mut keys = body_object.keys().cloned().collect::<Vec<_>>();
+                        keys.sort();
+                        keys.join(", ")
+                    }));
                 }
             }
             impact.push(format!(
@@ -1716,11 +1716,7 @@ fn validate_crip_operation(
 }
 
 fn confirmation_token(params: &serde_json::Value) -> String {
-    let mut canonical = params.clone();
-    if let Some(object) = canonical.as_object_mut() {
-        object.remove("confirm_token");
-        object.remove("confirmed");
-    }
+    let canonical = canonical_crip_params(params);
     let issued_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1762,11 +1758,7 @@ fn valid_confirmation_token(params: &serde_json::Value, token: &str) -> bool {
     if timestamp > now || now.saturating_sub(timestamp) > 600_000 {
         return false;
     }
-    let mut canonical = params.clone();
-    if let Some(object) = canonical.as_object_mut() {
-        object.remove("confirm_token");
-        object.remove("confirmed");
-    }
+    let canonical = canonical_crip_params(params);
     let material = format!(
         "{}|{timestamp}|{nonce}",
         serde_json::to_string(&canonical).unwrap_or_default()
@@ -1775,6 +1767,28 @@ fn valid_confirmation_token(params: &serde_json::Value, token: &str) -> bool {
         Hmac::<Sha256>::new_from_slice(confirmation_secret().as_bytes()).expect("valid HMAC key");
     mac.update(material.as_bytes());
     hex::encode(mac.finalize().into_bytes()) == signature
+}
+
+fn canonical_crip_params(params: &serde_json::Value) -> serde_json::Value {
+    match params {
+        serde_json::Value::Object(object) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys = object.keys().collect::<Vec<_>>();
+            keys.sort();
+            for key in keys {
+                let value = &object[key];
+                if matches!(key.as_str(), "confirm_token" | "confirmed") {
+                    continue;
+                }
+                sorted.insert(key.clone(), canonical_crip_params(value));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical_crip_params).collect())
+        }
+        value => value.clone(),
+    }
 }
 
 fn confirmation_issued_at(token: &str) -> Option<u64> {

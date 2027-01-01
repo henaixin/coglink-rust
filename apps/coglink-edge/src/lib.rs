@@ -631,6 +631,11 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| TaskError::InvalidParams("ssh_exec requires host".into()))?;
+    if host.contains("@") || host.contains("/") || host.contains("://") {
+        return Err(TaskError::InvalidParams(
+            "ssh_exec host must be a hostname or IP".into(),
+        ));
+    }
     let username = params
         .get("username")
         .or_else(|| params.get("user"))
@@ -646,6 +651,21 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
         .get("port")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(22);
+    if port == 0 || port > u16::MAX as u64 {
+        return Err(TaskError::InvalidParams(
+            "ssh_exec port must be between 1 and 65535".into(),
+        ));
+    }
+    if params.get("password").is_some()
+        && params
+            .get("auth")
+            .and_then(|auth| auth.get("password"))
+            .is_some()
+    {
+        return Err(TaskError::InvalidParams(
+            "ssh_exec password was specified twice".into(),
+        ));
+    }
     let port = u16::try_from(port)
         .map_err(|_| TaskError::InvalidParams("ssh_exec port is out of range".into()))?;
     let timeout_ms = params
@@ -671,6 +691,24 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
     } else {
         tokio::process::Command::new(ssh_binary)
     };
+    if let Some(key) = params
+        .get("auth")
+        .and_then(|auth| auth.get("private_key_path"))
+        .and_then(serde_json::Value::as_str)
+    {
+        ssh_process.args(["-i", key]);
+    }
+    if let Some(known_hosts) = params
+        .get("known_hosts")
+        .and_then(serde_json::Value::as_str)
+    {
+        ssh_process.args([
+            "-o",
+            &format!("UserKnownHostsFile={known_hosts}"),
+            "-o",
+            "StrictHostKeyChecking=yes",
+        ]);
+    }
     ssh_process
         .args([
             "-o",
@@ -700,6 +738,15 @@ async fn execute_http_request(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, TaskError> {
     if matches!(action, "crip_scan" | "crip_call") {
+        if params
+            .get("base_url")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            return Err(TaskError::InvalidParams(format!(
+                "{action} requires base_url"
+            )));
+        }
         for field in ["username", "password"] {
             if params
                 .get(field)
@@ -712,10 +759,10 @@ async fn execute_http_request(
             }
         }
         if action == "crip_call"
-            && params
-                .get("op")
-                .and_then(serde_json::Value::as_str)
-                .is_none()
+            && !matches!(
+                params.get("op").and_then(serde_json::Value::as_str),
+                Some("call" | "login" | "flow")
+            )
         {
             return Err(TaskError::InvalidParams("crip_call requires op".into()));
         }
@@ -751,10 +798,16 @@ async fn execute_http_request(
     let url = explicit_url
         .or(derived_url.as_deref())
         .ok_or_else(|| TaskError::InvalidParams(format!("{action} requires url or base_url")))?;
+    let url = if let Some((scheme, rest)) = url.split_once("://") {
+        format!("{}://{rest}", scheme.to_ascii_lowercase())
+    } else {
+        url.to_owned()
+    };
     let method = params
         .get("method")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("GET")
+        .to_ascii_uppercase()
         .parse::<reqwest::Method>()
         .map_err(|error| TaskError::InvalidParams(format!("{action} invalid method: {error}")))?;
     let client = reqwest::Client::new();
@@ -763,6 +816,14 @@ async fn execute_http_request(
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(30_000)
         .min(120_000);
+    if params
+        .get("timeout_ms")
+        .is_some_and(|value| value.as_u64() == Some(0))
+    {
+        return Err(TaskError::InvalidParams(
+            "timeout_ms must be greater than zero".into(),
+        ));
+    }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(TaskError::InvalidParams(format!(
             "{action} url must use http or https"
@@ -801,7 +862,10 @@ async fn execute_http_request(
             }
         }
     }
-    if let Some(headers) = params.get("headers").and_then(serde_json::Value::as_object) {
+    if let Some(headers_value) = params.get("headers") {
+        let headers = headers_value
+            .as_object()
+            .ok_or_else(|| TaskError::InvalidParams("headers must be an object".into()))?;
         for (name, value) in headers {
             let value = value
                 .as_str()
@@ -810,47 +874,60 @@ async fn execute_http_request(
         }
     }
     if let Some(body) = params.get("body") {
-        if let Some(body) = body.as_str() {
-            request = request.body(body.to_owned());
-        } else {
-            request = request.json(body);
-        }
+        let body = body
+            .as_str()
+            .ok_or_else(|| TaskError::InvalidParams("body must be a string".into()))?;
+        request = request.body(body.to_owned());
     }
     let started = Instant::now();
-    let response = request
-        .send()
-        .await
-        .map_err(|error| TaskError::Failed(format!("{action} failed: {error}")))?;
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            TaskError::TimedOut
+        } else {
+            TaskError::Failed(format!("{action} failed: {error}"))
+        }
+    })?;
     let status = response.status().as_u16();
     let headers = response
         .headers()
         .iter()
-        .map(|(name, value)| {
-            (
-                name.to_string(),
-                serde_json::Value::String(value.to_str().unwrap_or_default().to_owned()),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    let body = response
+        .filter(|(name, _)| !name.as_str().eq_ignore_ascii_case("set-cookie"))
+        .fold(serde_json::Map::new(), |mut headers, (name, value)| {
+            let value = value.to_str().unwrap_or_default();
+            let entry = headers
+                .entry(name.to_string())
+                .or_insert_with(|| serde_json::Value::String(String::new()));
+            let current = entry.as_str().unwrap_or_default();
+            *entry = serde_json::Value::String(if current.is_empty() {
+                value.to_owned()
+            } else {
+                format!("{current}, {value}")
+            });
+            headers
+        });
+    let mut body = response
         .text()
         .await
         .map_err(|error| TaskError::Failed(format!("{action} response failed: {error}")))?;
+    let body_truncated = body.len() > 65_536;
+    if body_truncated {
+        body.truncate(65_536);
+    }
     Ok(
-        serde_json::json!({"status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()}),
+        serde_json::json!({"status": status, "headers": headers, "body": body, "body_truncated": body_truncated, "duration_ms": started.elapsed().as_millis()}),
     )
 }
 
 async fn execute_serial_command(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, TaskError> {
-    if params
+    let target = params
         .get("target")
         .and_then(serde_json::Value::as_str)
-        .is_none()
-    {
+        .ok_or_else(|| TaskError::InvalidParams("serial_exec requires target".into()))?;
+    if !matches!(target, "edge" | "client") {
         return Err(TaskError::InvalidParams(
-            "serial_exec requires target".into(),
+            "serial_exec target is invalid".into(),
         ));
     }
     let op = params
@@ -859,6 +936,23 @@ async fn execute_serial_command(
         .unwrap_or("exec");
     if !matches!(op, "exec" | "list" | "write") {
         return Err(TaskError::InvalidParams("serial_exec op is invalid".into()));
+    }
+    if op == "write"
+        && !params
+            .get("confirmed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        return Err(TaskError::InvalidParams(
+            "serial_exec write requires confirmed=true".into(),
+        ));
+    }
+    if op == "list" {
+        return Ok(serde_json::json!({
+            "op": "list",
+            "ports": [],
+            "allow_configured": false
+        }));
     }
     let port = params
         .get("port")

@@ -346,8 +346,12 @@ pub fn task_result_from_event(
         TaskEvent::FinishedWithError { outcome, message } => Some(result_for_task_error(
             request_id,
             task_id,
-            if outcome == TaskOutcome::Cancelled {
+            if outcome == TaskOutcome::NotExecuted {
+                TaskError::InvalidParams(message)
+            } else if outcome == TaskOutcome::Cancelled {
                 TaskError::Cancelled
+            } else if message == "task timed out" {
+                TaskError::TimedOut
             } else {
                 TaskError::Failed(message)
             },
@@ -425,11 +429,17 @@ pub fn result_for_task_error(
             ErrorCode::ETaskCancelled,
             "task cancelled".into(),
         ),
-        TaskError::TimedOut => (
-            TaskOutcome::Failed,
-            ErrorCode::ETaskFailed,
-            "task timed out".into(),
-        ),
+        TaskError::TimedOut => {
+            let error = ErrorObject::new(
+                ErrorCode::ETaskFailed,
+                "task timed out",
+                ErrorSource::EdgeAgent,
+                request_id.clone(),
+            )
+            .with_details(serde_json::json!({"timed_out": true}))
+            .expect("timeout details are an object");
+            return ResultMessage::new(request_id, task_id, TaskOutcome::Failed, None, Some(error));
+        }
         TaskError::InvalidParams(message) => {
             (TaskOutcome::NotExecuted, ErrorCode::EInvalidParams, message)
         }

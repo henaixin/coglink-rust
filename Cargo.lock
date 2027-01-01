@@ -957,6 +957,7 @@ dependencies = [
  "coglink-protocol",
  "coglink-storage-sqlite",
  "futures-util",
+ "md-5 0.10.6",
  "reqwest",
  "serde",
  "serde_json",

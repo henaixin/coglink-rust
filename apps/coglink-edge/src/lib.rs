@@ -10,7 +10,9 @@ use coglink_runner::{
     task_result_from_event, unsupported_task_result,
 };
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
@@ -154,18 +156,7 @@ impl EdgeSession {
 
 pub fn edge_capabilities() -> Vec<String> {
     let mut capabilities = coglink_actions::capabilities();
-    capabilities.extend(
-        [
-            "tcp_probe",
-            "http_request",
-            "exec",
-            "ssh_exec",
-            "crip_call",
-            "crip_scan",
-        ]
-        .into_iter()
-        .map(String::from),
-    );
+    capabilities.push("tcp_probe".into());
     capabilities.push(format!("agent_version={}", env!("CARGO_PKG_VERSION")));
     capabilities
 }
@@ -191,6 +182,15 @@ pub struct EdgeTransport {
         >,
     >,
     runner: Runner,
+    task_events_tx: mpsc::UnboundedSender<TaskEventEnvelope>,
+    task_events_rx: mpsc::UnboundedReceiver<TaskEventEnvelope>,
+    task_cancellations: HashMap<String, tokio::sync::watch::Sender<bool>>,
+}
+
+struct TaskEventEnvelope {
+    request_id: String,
+    task_id: String,
+    event: coglink_runner::TaskEvent,
 }
 
 impl EdgeTransport {
@@ -200,10 +200,14 @@ impl EdgeTransport {
             .map_err(|_| EdgeTransportError::Timeout)?
             .map_err(|error| EdgeTransportError::Connect(error.to_string()))?;
         let (writer, reader) = stream.split();
+        let (task_events_tx, task_events_rx) = mpsc::unbounded_channel();
         let mut transport = Self {
             writer,
             reader,
             runner: Runner::new(8, 32, 8, 2),
+            task_events_tx,
+            task_events_rx,
+            task_cancellations: HashMap::new(),
         };
         let register = session.begin_register();
         transport.send_json(&register).await?;
@@ -265,30 +269,53 @@ impl EdgeTransport {
         session: &mut EdgeSession,
         heartbeat_interval: Duration,
     ) -> Result<(), EdgeTransportError> {
+        let mut heartbeat = tokio::time::interval(heartbeat_interval.max(Duration::from_millis(1)));
+        heartbeat.tick().await;
         loop {
-            let message = timeout(heartbeat_interval, self.reader.next()).await;
-            match message {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    self.handle_protocol_frame(&text).await?;
-                }
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
-                    session.mark_disconnected();
-                    return Ok(());
-                }
-                Ok(Some(Err(error))) => {
-                    session.mark_disconnected();
-                    return Err(EdgeTransportError::Connect(error.to_string()));
-                }
-                Err(_) => {
-                    self.writer
-                        .send(Message::Ping(Vec::new().into()))
-                        .await
+            tokio::select! {
+                message = self.reader.next() => match message {
+                    Some(Ok(Message::Text(text))) => self.handle_protocol_frame(&text).await?,
+                    Some(Ok(Message::Close(_))) | None => {
+                        session.mark_disconnected();
+                        return Ok(())
+                    }
+                    Some(Err(error)) => {
+                        session.mark_disconnected();
+                        return Err(EdgeTransportError::Connect(error.to_string()))
+                    }
+                    _ => {}
+                },
+                event = self.task_events_rx.recv() => {
+                    if let Some(event) = event {
+                        self.send_task_event(event).await?;
+                    }
+                },
+                _ = heartbeat.tick() => {
+                    self.writer.send(Message::Ping(Vec::new().into())).await
                         .map_err(|error| EdgeTransportError::Connect(error.to_string()))?;
                     session.record_heartbeat(Instant::now());
-                }
-                _ => {}
+                },
             }
         }
+    }
+
+    async fn send_task_event(
+        &mut self,
+        event: TaskEventEnvelope,
+    ) -> Result<(), EdgeTransportError> {
+        let request_id = event.request_id;
+        let task_id = event.task_id;
+        let task_event = event.event;
+        if let Some(progress) =
+            progress_message_from_event(request_id.clone(), task_id.clone(), task_event.clone())
+        {
+            self.send_json(&progress).await?;
+        }
+        if let Some(result) = task_result_from_event(request_id, task_id.clone(), task_event) {
+            self.task_cancellations.remove(&task_id);
+            self.send_json(&result).await?;
+        }
+        Ok(())
     }
 
     async fn handle_protocol_frame(&mut self, text: &str) -> Result<(), EdgeTransportError> {
@@ -341,39 +368,48 @@ impl EdgeTransport {
                         return Err(EdgeTransportError::Protocol("runner is closed".into()));
                     }
                 };
-                while let Some(event) = handle.recv().await {
-                    if let Some(progress) = progress_message_from_event(
-                        task.request_id.clone(),
-                        task.task_id.clone(),
-                        event.clone(),
-                    ) {
-                        self.send_json(&progress).await?;
+                self.task_cancellations
+                    .insert(task.task_id.clone(), handle.cancellation());
+                let events_tx = self.task_events_tx.clone();
+                let request_id = task.request_id;
+                let task_id = task.task_id;
+                tokio::spawn(async move {
+                    while let Some(event) = handle.recv().await {
+                        if events_tx
+                            .send(TaskEventEnvelope {
+                                request_id: request_id.clone(),
+                                task_id: task_id.clone(),
+                                event,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    if let Some(result) =
-                        task_result_from_event(task.request_id.clone(), task.task_id.clone(), event)
-                    {
-                        self.send_json(&result).await?;
-                        break;
-                    }
-                }
+                });
                 Ok(())
             }
             WsMessageType::Control => {
                 let control: ControlMessage = serde_json::from_str(text)
                     .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
-                let result = ResultMessage::new(
-                    control.request_id.clone(),
-                    control.task_id,
-                    TaskOutcome::Cancelled,
-                    None,
-                    Some(ErrorObject::new(
-                        ErrorCode::ETaskCancelled,
-                        "task cancellation acknowledged",
-                        ErrorSource::EdgeAgent,
-                        control.request_id,
-                    )),
-                );
-                self.send_json(&result).await
+                if let Some(cancellation) = self.task_cancellations.get(&control.task_id) {
+                    let _ = cancellation.send(true);
+                    Ok(())
+                } else {
+                    let result = ResultMessage::new(
+                        control.request_id.clone(),
+                        control.task_id,
+                        TaskOutcome::NotExecuted,
+                        None,
+                        Some(ErrorObject::new(
+                            ErrorCode::ETaskUnknown,
+                            "task is not running",
+                            ErrorSource::EdgeAgent,
+                            control.request_id,
+                        )),
+                    );
+                    self.send_json(&result).await
+                }
             }
             WsMessageType::ConnectRequest => {
                 let request: ConnectRequestMessage = serde_json::from_str(text)

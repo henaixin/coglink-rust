@@ -36,9 +36,20 @@ impl TaskSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskEvent {
-    Progress { phase: String, elapsed_ms: u64 },
-    Heartbeat { elapsed_ms: u64 },
-    Finished { outcome: TaskOutcome },
+    Progress {
+        phase: String,
+        elapsed_ms: u64,
+    },
+    Heartbeat {
+        elapsed_ms: u64,
+    },
+    Finished {
+        outcome: TaskOutcome,
+    },
+    FinishedWithError {
+        outcome: TaskOutcome,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +117,10 @@ impl TaskHandle {
 
     pub fn cancel(&self) {
         let _ = self.cancel.send(true);
+    }
+
+    pub fn cancellation(&self) -> watch::Sender<bool> {
+        self.cancel.clone()
     }
 }
 
@@ -251,13 +266,26 @@ async fn run_item(mut item: WorkItem) {
     }
     heartbeat.abort();
 
-    let outcome = match result {
-        Ok(Some(Ok(Ok(())))) => TaskOutcome::Succeeded,
-        Ok(None) | Ok(Some(Ok(Err(TaskError::Cancelled)))) => TaskOutcome::Cancelled,
-        Ok(Some(Ok(Err(TaskError::TimedOut)))) | Err(_) => TaskOutcome::Failed,
-        Ok(Some(Ok(Err(TaskError::Failed(_))))) | Ok(Some(Err(_))) => TaskOutcome::Failed,
+    let terminal = match result {
+        Ok(Some(Ok(Ok(())))) => TaskEvent::Finished {
+            outcome: TaskOutcome::Succeeded,
+        },
+        Ok(None) | Ok(Some(Ok(Err(TaskError::Cancelled)))) => TaskEvent::Finished {
+            outcome: TaskOutcome::Cancelled,
+        },
+        Ok(Some(Ok(Err(TaskError::TimedOut)))) | Err(_) => TaskEvent::FinishedWithError {
+            outcome: TaskOutcome::Failed,
+            message: "task timed out".into(),
+        },
+        Ok(Some(Ok(Err(TaskError::Failed(message))))) => TaskEvent::FinishedWithError {
+            outcome: TaskOutcome::Failed,
+            message,
+        },
+        Ok(Some(Err(_))) => TaskEvent::Finished {
+            outcome: TaskOutcome::Failed,
+        },
     };
-    let _ = item.events.send(TaskEvent::Finished { outcome }).await;
+    let _ = item.events.send(terminal).await;
 }
 
 async fn heartbeat_loop(events: mpsc::Sender<TaskEvent>, interval: Duration, started: Instant) {
@@ -305,6 +333,15 @@ pub fn task_result_from_event(
                 request_id, task_id, outcome, None, error,
             ))
         }
+        TaskEvent::FinishedWithError { outcome, message } => Some(result_for_task_error(
+            request_id,
+            task_id,
+            if outcome == TaskOutcome::Cancelled {
+                TaskError::Cancelled
+            } else {
+                TaskError::Failed(message)
+            },
+        )),
         TaskEvent::Progress { .. } | TaskEvent::Heartbeat { .. } => None,
     }
 }
@@ -325,7 +362,7 @@ pub fn progress_message_from_event(
         TaskEvent::Heartbeat { elapsed_ms } => Some(coglink_protocol::ws::ProgressMessage::new(
             request_id, task_id, "running", elapsed_ms, None,
         )),
-        TaskEvent::Finished { .. } => None,
+        TaskEvent::Finished { .. } | TaskEvent::FinishedWithError { .. } => None,
     }
 }
 

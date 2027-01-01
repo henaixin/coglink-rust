@@ -1,4 +1,4 @@
-use coglink_config::ConfigDocument;
+use coglink_config::{ConfigDocument, EdgeConfig};
 use coglink_edge::{EdgeSession, ReconnectPolicy};
 use coglink_identity::DeviceIdentity;
 use coglink_protocol::ServiceIdentity;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 fn main() {
-    let config = ConfigDocument::default_for("site");
+    let config = load_config("site");
     let _identity = ServiceIdentity::new("coglink-edge");
     let controller_runtime = ControllerRuntime::start().expect("start Tokio controller runtime");
     let state_dir = expand_state_dir(&config.edge.agent.state_dir);
@@ -32,6 +32,19 @@ fn main() {
         });
     }
     run_edge_ui(controller_runtime);
+}
+
+fn load_config(environment: &str) -> ConfigDocument {
+    let mut defaults = ConfigDocument::default_for(environment);
+    let Ok(path) = std::env::var("COGLINK_CONFIG") else {
+        return defaults;
+    };
+    let yaml = std::fs::read_to_string(path).expect("read COGLINK_CONFIG");
+    if let Ok(document) = ConfigDocument::from_yaml(&yaml) {
+        return document;
+    }
+    defaults.edge = serde_yaml::from_str::<EdgeConfig>(&yaml).expect("parse edge config");
+    defaults
 }
 
 fn expand_state_dir(value: &str) -> PathBuf {

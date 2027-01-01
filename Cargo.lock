@@ -954,8 +954,13 @@ dependencies = [
  "coglink-config",
  "coglink-kb-local",
  "coglink-protocol",
+ "futures-util",
+ "serde",
+ "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-tungstenite",
+ "uuid",
 ]
 
 [[package]]

@@ -1273,8 +1273,9 @@ fn extract_pdf_hex_text(
         rest = &rest[start + 1..];
         let Some(end) = rest.find('>') else { break };
         let token = &rest[..end];
-        let tail = &rest[end + 1..rest.len().min(end + 12)];
-        if tail.contains("Tj") && token.len() % 4 == 0 {
+        let tail_end = rest.len().min(end + 12);
+        let tail = &rest.as_bytes()[end + 1..tail_end];
+        if tail.windows(2).any(|window| window == b"Tj") && token.len() % 4 == 0 {
             let mut value = String::new();
             for chunk in token.as_bytes().chunks(4) {
                 if let Ok(code) = u16::from_str_radix(std::str::from_utf8(chunk).unwrap_or(""), 16)

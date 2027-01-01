@@ -11,7 +11,8 @@ use coglink_runner::{
     task_result_from_event, unsupported_task_result,
 };
 use futures_util::{SinkExt, StreamExt};
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use sm2::{PublicKey, elliptic_curve::common::getrandom::SysRng, pke::EncryptingKey};
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -864,9 +865,10 @@ async fn execute_crip_request(
         .map_err(|error| TaskError::Failed(format!("CRIP client failed: {error}")))?;
     let public_path = "/um/get_public_key";
     let user_agent = format!("coglink-edge/1.0 ({action})");
-    let mut fingerprint = Sha256::new();
+    let mut fingerprint =
+        Hmac::<Sha256>::new_from_slice(b"7E#2p9!kLmNqR$sT&vWxYz@2024").expect("valid HMAC key");
     fingerprint.update(user_agent.as_bytes());
-    let fingerprint = hex::encode(fingerprint.finalize());
+    let fingerprint = hex::encode(fingerprint.finalize().into_bytes());
     let public = client
         .get(format!("{base}{public_path}"))
         .timeout(Duration::from_millis(timeout_ms))
@@ -895,7 +897,30 @@ async fn execute_crip_request(
         .send()
         .await
         .map_err(|error| TaskError::Failed(format!("CRIP login failed: {error}")))?;
+    let login_status = login.status().as_u16();
     let login_body: serde_json::Value = login.json().await.unwrap_or_default();
+    let login_error_code = login_body
+        .get("errorCode")
+        .or_else(|| {
+            login_body
+                .get("data")
+                .and_then(|value| value.get("errorCode"))
+        })
+        .and_then(serde_json::Value::as_i64);
+    if login_status == 401 || login_error_code.is_some_and(|code| code != 0) {
+        return Err(TaskError::AuthUnauthorized {
+            message: login_body
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("CRIP authentication failed")
+                .into(),
+            details: serde_json::json!({
+                "status": login_status,
+                "error_code": login_error_code,
+                "error_msg": login_body.get("message").cloned().unwrap_or(serde_json::Value::Null)
+            }),
+        });
+    }
     let token = login_body
         .get("user_token")
         .or_else(|| login_body.get("token"))
@@ -907,6 +932,7 @@ async fn execute_crip_request(
             "op": "login",
             "authenticated": true,
             "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
+            "target_reason": "explicit",
             "user_id": login_body.get("user_id").or_else(|| login_body.get("data").and_then(|value| value.get("user_id"))).cloned().unwrap_or(serde_json::Value::Null),
             "expires_in": login_body.get("expires_in").cloned().unwrap_or(serde_json::Value::Null)
         }));
@@ -918,6 +944,7 @@ async fn execute_crip_request(
             "/app/main-app/user/login",
             "/app/main-app/static/js/app.js",
         ];
+        let scan_started = Instant::now();
         let mut responses = Vec::new();
         for scan_path in scan_paths {
             let response = client
@@ -932,22 +959,40 @@ async fn execute_crip_request(
         }
         let app_config = responses
             .first()
-            .map(|(_, body)| body.clone())
+            .map(|(_, body)| body.as_str())
             .unwrap_or_default();
+        let html = responses
+            .iter()
+            .find(|(path, _)| *path == "/app/main-app/")
+            .map(|(_, body)| body.as_str())
+            .unwrap_or_default();
+        let javascript = responses
+            .iter()
+            .find(|(path, _)| *path == "/app/main-app/static/js/app.js")
+            .map(|(_, body)| body.as_str())
+            .unwrap_or_default();
+        let (apps, mut routes_detail) = parse_crip_registry(app_config);
+        let (js_routes, apis_detail) = parse_crip_javascript(javascript);
+        routes_detail.extend(js_routes);
+        routes_detail
+            .sort_by(|left, right| left["path"].to_string().cmp(&right["path"].to_string()));
+        routes_detail.dedup_by(|left, right| left.get("path") == right.get("path"));
         return Ok(serde_json::json!({
             "op": "scan",
             "authenticated": true,
             "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
             "target_reason": "explicit",
             "risk_level": "R0",
-            "apps": [],
-            "routes": [],
-            "routes_detail": responses.iter().map(|(path, body)| serde_json::json!({"path": path, "body": body})).collect::<Vec<_>>(),
-            "apis_detail": [],
+            "apps": apps,
+            "routes": routes_detail.len(),
+            "routes_detail": routes_detail,
+            "apis": apis_detail.len(),
+            "apis_detail": apis_detail,
             "truncated": false,
             "registry_error": if app_config.is_empty() { serde_json::Value::String("empty response".into()) } else { serde_json::Value::Null },
-            "login_page_error": null,
-            "platform_error_codes": []
+            "login_page_error": html.is_empty(),
+            "platform_error_codes": [],
+            "duration_ms": scan_started.elapsed().as_millis()
         }));
     }
     if op == Some("batch") {
@@ -976,6 +1021,7 @@ async fn execute_crip_request(
             let mut request = client
                 .request(method, format!("{base}{path}"))
                 .bearer_auth(token)
+                .header("User-Agent", &user_agent)
                 .timeout(Duration::from_millis(timeout_ms));
             if let Some(body) = item.get("body") {
                 request = request.json(body);
@@ -984,10 +1030,16 @@ async fn execute_crip_request(
                 .send()
                 .await
                 .map_err(|error| TaskError::Failed(format!("CRIP batch call failed: {error}")))?;
-            executed.push(serde_json::json!({"index": index, "ok": response.status().is_success(), "code": response.status().as_u16()}));
+            let status = response.status();
+            executed.push(serde_json::json!({
+                "index": index,
+                "ok": status.is_success(),
+                "code": if status.is_success() { "OK" } else { status.as_str() },
+                "message": format!("HTTP {}", status.as_u16())
+            }));
         }
         return Ok(
-            serde_json::json!({"op": "batch", "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "count": executed.len(), "items": executed}),
+            serde_json::json!({"op": "batch", "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "count": executed.len(), "executed": executed.len(), "succeeded": executed.iter().filter(|item| item.get("ok").and_then(serde_json::Value::as_bool) == Some(true)).count(), "items": executed}),
         );
     }
     let path = params
@@ -1020,8 +1072,18 @@ async fn execute_crip_request(
         .await
         .map_err(|error| TaskError::Failed(format!("CRIP call failed: {error}")))?;
     let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                serde_json::Value::String(value.to_str().unwrap_or_default().to_owned()),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
     let body = response.text().await.unwrap_or_default();
-    let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "requested target", "risk_level": "R0", "status": status, "headers": {}, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
+    let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "risk_level": "R0", "status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
     if action == "crip_scan" {
         result["apps"] = public_body
             .get("apps")
@@ -1033,6 +1095,98 @@ async fn execute_crip_request(
             .unwrap_or_else(|| serde_json::json!([]));
     }
     Ok(result)
+}
+
+fn parse_crip_registry(body: &str) -> (usize, Vec<serde_json::Value>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (0, Vec::new());
+    };
+    let apps = value
+        .get("register")
+        .and_then(serde_json::Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let mut routes = Vec::new();
+    fn walk(value: &serde_json::Value, routes: &mut Vec<serde_json::Value>) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(path) = object
+                    .get("path")
+                    .or_else(|| object.get("fullPath"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|path| !path.is_empty())
+                {
+                    routes.push(serde_json::json!({"path": path}));
+                }
+                for child in object.values() {
+                    walk(child, routes);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, routes);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(
+        value.get("menu").unwrap_or(&serde_json::Value::Null),
+        &mut routes,
+    );
+    routes.sort_by_key(|route| route["path"].to_string());
+    routes.dedup_by(|left, right| left["path"] == right["path"]);
+    (apps, routes)
+}
+
+fn quoted_values_after(source: &str, key: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut offset = 0;
+    while let Some(relative) = source[offset..].find(key) {
+        let start = offset + relative + key.len();
+        let rest = &source[start..];
+        let Some(quote) = rest.find(['\"', '\'']) else {
+            break;
+        };
+        let quote_char = rest.as_bytes()[quote] as char;
+        let tail = &rest[quote + 1..];
+        let Some(end) = tail.find(quote_char) else {
+            break;
+        };
+        values.push(tail[..end].to_owned());
+        offset = start + quote + 1 + end;
+    }
+    values
+}
+
+fn parse_crip_javascript(source: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let routes = quoted_values_after(source, "path:")
+        .into_iter()
+        .filter(|path| path.starts_with('/') && !path.contains('.') && !path.contains(' '))
+        .map(|path| serde_json::json!({"path": path}))
+        .collect::<Vec<_>>();
+    let mut apis = Vec::new();
+    for url in quoted_values_after(source, "url:") {
+        if !url.starts_with('/') || url.contains(' ') {
+            continue;
+        }
+        let Some(index) = source.find(&format!("url: \"{url}\"")) else {
+            continue;
+        };
+        let start = index.saturating_sub(400);
+        let nearby = &source[start..(index + url.len() + 200).min(source.len())];
+        let Some(base) = quoted_values_after(nearby, "baseURL:").into_iter().next() else {
+            continue;
+        };
+        let method = quoted_values_after(nearby, "method:")
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        apis.push(serde_json::json!({"endpoint": format!("{}{}", base.trim_end_matches('/'), url), "method": method}));
+    }
+    apis.sort_by_key(|api| api["endpoint"].to_string());
+    apis.dedup_by(|left, right| left["endpoint"] == right["endpoint"]);
+    (routes, apis)
 }
 
 fn sm2_encrypt_password(public_key: &str, password: &str) -> Result<String, TaskError> {

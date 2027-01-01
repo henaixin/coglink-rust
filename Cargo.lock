@@ -1027,6 +1027,7 @@ dependencies = [
  "coglink-ui-gpui",
  "futures-util",
  "hex",
+ "hmac 0.12.1",
  "reqwest",
  "serde",
  "serde_json",

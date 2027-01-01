@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 hex.workspace = true
+hmac.workspace = true
 sm2.workspace = true
 sha2.workspace = true
 coglink-actions = { path = "../../crates/coglink-actions" }

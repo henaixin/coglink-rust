@@ -50,6 +50,10 @@ pub enum TaskEvent {
         outcome: TaskOutcome,
         message: String,
     },
+    FinishedWithAuthError {
+        message: String,
+        details: serde_json::Value,
+    },
     FinishedWithData {
         data: serde_json::Value,
     },
@@ -78,6 +82,10 @@ pub enum TaskError {
         data: serde_json::Value,
     },
     InvalidParams(String),
+    AuthUnauthorized {
+        message: String,
+        details: serde_json::Value,
+    },
     Succeeded(serde_json::Value),
     Failed(String),
 }
@@ -305,6 +313,9 @@ async fn run_item(mut item: WorkItem) {
             outcome: TaskOutcome::Failed,
             message,
         },
+        Ok(Some(Ok(Err(TaskError::AuthUnauthorized { message, details })))) => {
+            TaskEvent::FinishedWithAuthError { message, details }
+        }
         Ok(Some(Ok(Err(TaskError::InvalidParams(message))))) => TaskEvent::FinishedWithError {
             outcome: TaskOutcome::NotExecuted,
             message,
@@ -374,6 +385,11 @@ pub fn task_result_from_event(
                 TaskError::Failed(message)
             },
         )),
+        TaskEvent::FinishedWithAuthError { message, details } => Some(result_for_task_error(
+            request_id,
+            task_id,
+            TaskError::AuthUnauthorized { message, details },
+        )),
         TaskEvent::FinishedWithData { data } => Some(ResultMessage::new(
             request_id,
             task_id,
@@ -412,6 +428,7 @@ pub fn progress_message_from_event(
         )),
         TaskEvent::Finished { .. }
         | TaskEvent::FinishedWithError { .. }
+        | TaskEvent::FinishedWithAuthError { .. }
         | TaskEvent::FinishedWithData { .. }
         | TaskEvent::FinishedWithTimeout { .. }
         | TaskEvent::FinishedWithTimeoutData { .. } => None,
@@ -477,6 +494,24 @@ pub fn result_for_task_error(
         }
         TaskError::InvalidParams(message) => {
             (TaskOutcome::NotExecuted, ErrorCode::EInvalidParams, message)
+        }
+        TaskError::AuthUnauthorized { message, details } => {
+            return ResultMessage::new(
+                request_id.clone(),
+                task_id,
+                TaskOutcome::Failed,
+                None,
+                Some(
+                    ErrorObject::new(
+                        ErrorCode::EAuthUnauthorized,
+                        message,
+                        ErrorSource::EdgeAgent,
+                        request_id,
+                    )
+                    .with_details(details)
+                    .expect("authentication details are an object"),
+                ),
+            );
         }
         TaskError::Succeeded(_) => (
             TaskOutcome::Succeeded,

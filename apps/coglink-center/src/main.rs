@@ -266,8 +266,14 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     };
                     let route = state.hub.lock().await.tasks.get(&result.task_id).cloned();
                     if let Some(route) = route.filter(|route| route.edge_id == entity_id) {
-                        if finish_task(&state, &result).await.is_err() {
-                            let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task result persistence failed","retryable":true}}).to_string().into()));
+                        match finish_task(&state, &result).await {
+                            Ok(false) => {
+                                state.hub.lock().await.tasks.remove(&result.task_id);
+                            }
+                            Ok(true) => {}
+                            Err(_) => {
+                                let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task result persistence failed","retryable":true}}).to_string().into()));
+                            }
                         }
                     }
                 }
@@ -365,14 +371,6 @@ async fn persist_task(
     sqlx::query("INSERT INTO forward.websocket_outbox (event_type, entity_id, payload) VALUES ('task.dispatch', $1, $2)")
         .bind(&task.task_id).bind(&payload).execute(&mut *transaction).await?;
     transaction.commit().await
-}
-
-async fn mark_outbox_sent(state: &AppState, event_type: &str, task_id: &str) {
-    let Some(storage) = &state.storage else {
-        return;
-    };
-    let _ = sqlx::query("UPDATE forward.websocket_outbox SET sent_at = now(), last_error = NULL WHERE event_type = $1 AND entity_id = $2 AND sent_at IS NULL")
-        .bind(event_type).bind(task_id).execute(storage.pool()).await;
 }
 
 fn start_outbox_worker(state: AppState) {
@@ -513,7 +511,7 @@ fn start_outbox_worker(state: AppState) {
     });
 }
 
-async fn finish_task(state: &AppState, result: &ResultMessage) -> Result<(), sqlx::Error> {
+async fn finish_task(state: &AppState, result: &ResultMessage) -> Result<bool, sqlx::Error> {
     let Some(storage) = &state.storage else {
         return Err(sqlx::Error::PoolClosed);
     };
@@ -534,7 +532,6 @@ async fn finish_task(state: &AppState, result: &ResultMessage) -> Result<(), sql
             &payload,
         )
         .await
-        .map(|_| ())
 }
 
 async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
@@ -567,11 +564,7 @@ async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             if persisted {
-                state.hub.lock().await.tasks.remove(&task_id);
-                let _ = route.client.send(Message::Text(
-                    serde_json::to_string(&result).unwrap().into(),
-                ));
-                mark_outbox_sent(&state, "task.result", &task_id).await;
+                let _ = route;
             } else {
                 let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task timeout persistence failed","retryable":true}}).to_string().into()));
                 let retry_state = state.clone();
@@ -580,14 +573,9 @@ async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        if finish_task(&retry_state, &retry_result).await.is_ok() {
-                            if let Some(route) =
-                                retry_state.hub.lock().await.tasks.remove(&retry_task_id)
-                            {
-                                let _ = route.client.send(Message::Text(
-                                    serde_json::to_string(&retry_result).unwrap().into(),
-                                ));
-                                mark_outbox_sent(&retry_state, "task.result", &retry_task_id).await;
+                        if let Ok(applied) = finish_task(&retry_state, &retry_result).await {
+                            if !applied {
+                                retry_state.hub.lock().await.tasks.remove(&retry_task_id);
                             }
                             break;
                         }

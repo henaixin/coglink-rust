@@ -108,7 +108,17 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
     let mut role = None;
     let mut entity_id = String::new();
     let client_session_id = uuid::Uuid::new_v4().to_string();
-    while let Some(Ok(Message::Text(text))) = stream.next().await {
+    while let Some(Ok(message)) = stream.next().await {
+        let Message::Text(text) = message else {
+            match message {
+                Message::Ping(payload) => {
+                    let _ = outgoing.send(Message::Pong(payload));
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+            continue;
+        };
         let value: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
             Err(_) => continue,
@@ -248,6 +258,8 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                             },
                         );
                         schedule_timeout(&state, &task).await;
+                    } else {
+                        let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":task.request_id,"error":{"code":"E_EDGE_OFFLINE","message":"edge is not connected","retryable":true}}).to_string().into()));
                     }
                 } else if kind == "control" && role == Some(WsRole::Client) {
                     let Ok(control) = serde_json::from_value::<ControlMessage>(value) else {

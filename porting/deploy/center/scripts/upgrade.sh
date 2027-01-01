@@ -51,6 +51,11 @@ if [[ "$kind" != compatible && "$allow_breaking" -ne 1 ]]; then
     exit 3
 fi
 
+if [[ "$kind" != compatible && -z "$manifest" ]]; then
+    echo "$kind upgrade requires --manifest release-manifest.json" >&2
+    exit 2
+fi
+
 if [[ -n "$manifest" ]]; then
     python3 - "$manifest" "$target" "$kind" <<'PY'
 import json
@@ -71,14 +76,18 @@ fi
 backup_dir="$($SCRIPT_DIR/backup.sh)"
 env_backup="$ROOT_DIR/.env.before-upgrade"
 cp "$ENV_FILE" "$env_backup"
-trap 'rm -f "$env_backup"' EXIT
 write_env_value COGLINK_CENTER_VERSION "$target"
+load_env
 
 if ! compose pull center center-migrate || ! compose --profile tools run --rm center-migrate || ! compose up -d --wait; then
-    echo "upgrade failed; previous .env saved at $env_backup" >&2
+    cp "$env_backup" "$ENV_FILE"
+    load_env
+    echo "upgrade failed; restored previous .env from $env_backup" >&2
     echo "database backup: $backup_dir" >&2
     exit 1
 fi
+
+rm -f "$env_backup"
 
 compose ps
 echo "Center upgraded from $current to $target"

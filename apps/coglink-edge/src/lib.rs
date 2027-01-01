@@ -11,6 +11,7 @@ use coglink_runner::{
 };
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -185,7 +186,18 @@ impl EdgeSession {
 
 pub fn edge_capabilities() -> Vec<String> {
     let mut capabilities = coglink_actions::capabilities();
-    capabilities.push("tcp_probe".into());
+    capabilities.extend(
+        [
+            "tcp_probe",
+            "exec",
+            "ssh_exec",
+            "http_request",
+            "crip_scan",
+            "crip_call",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
     capabilities.push(format!("agent_version={}", env!("CARGO_PKG_VERSION")));
     capabilities
 }
@@ -476,26 +488,203 @@ impl EdgeTransport {
 }
 
 async fn execute_task(action: String, params: serde_json::Value) -> Result<(), TaskError> {
-    if action != "tcp_probe" {
-        return Err(TaskError::Failed(format!("action {action} is unavailable")));
+    match action.as_str() {
+        "tcp_probe" => {
+            let host = params
+                .get("host")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| TaskError::Failed("tcp_probe requires host".into()))?;
+            let port = params
+                .get("port")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| TaskError::Failed("tcp_probe requires port".into()))?;
+            let port = u16::try_from(port)
+                .map_err(|_| TaskError::Failed("tcp_probe port is out of range".into()))?;
+            tokio::time::timeout(
+                Duration::from_millis(
+                    params
+                        .get("timeout_ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(5_000)
+                        .min(60_000),
+                ),
+                tokio::net::TcpStream::connect((host, port)),
+            )
+            .await
+            .map_err(|_| TaskError::TimedOut)?
+            .map_err(|error| TaskError::Failed(format!("tcp_probe failed: {error}")))?;
+            Ok(())
+        }
+        "exec" => execute_local_command(&params).await,
+        "ssh_exec" => execute_ssh_command(&params).await,
+        "http_request" | "crip_scan" | "crip_call" => execute_http_request(&action, &params).await,
+        "serial_exec" => execute_serial_command(&params).await,
+        _ => Err(TaskError::Failed(format!("unsupported action {action}"))),
     }
+}
+
+async fn execute_local_command(params: &serde_json::Value) -> Result<(), TaskError> {
+    let command = params
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .filter(|command| !command.trim().is_empty())
+        .ok_or_else(|| TaskError::Failed("exec requires command".into()))?;
+    let mut process = if params
+        .get("shell")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+    {
+        let mut process =
+            tokio::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
+        process
+            .arg(if cfg!(windows) { "/C" } else { "-c" })
+            .arg(command);
+        process
+    } else {
+        let mut words = command.split_whitespace();
+        let executable = words
+            .next()
+            .ok_or_else(|| TaskError::Failed("exec command is empty".into()))?;
+        let mut process = tokio::process::Command::new(executable);
+        process.args(words);
+        process
+    };
+    if let Some(cwd) = params.get("cwd").and_then(serde_json::Value::as_str) {
+        process.current_dir(cwd);
+    }
+    let output = process
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(TaskError::Failed(format!(
+            "exec exited with {}",
+            output.status
+        )))
+    }
+}
+
+async fn execute_ssh_command(params: &serde_json::Value) -> Result<(), TaskError> {
     let host = params
         .get("host")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| TaskError::Failed("tcp_probe requires host".into()))?;
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| TaskError::Failed("ssh_exec requires host".into()))?;
+    let username = params
+        .get("username")
+        .or_else(|| params.get("user"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| TaskError::Failed("ssh_exec requires username".into()))?;
+    let command = params
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| TaskError::Failed("ssh_exec requires command".into()))?;
     let port = params
         .get("port")
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| TaskError::Failed("tcp_probe requires port".into()))?;
+        .unwrap_or(22);
     let port = u16::try_from(port)
-        .map_err(|_| TaskError::Failed("tcp_probe port is out of range".into()))?;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::TcpStream::connect((host, port)),
+        .map_err(|_| TaskError::Failed("ssh_exec port is out of range".into()))?;
+    let output = tokio::process::Command::new(
+        std::env::var("COGLINK_SSH_BIN").unwrap_or_else(|_| "ssh".into()),
     )
+    .args([
+        "-o",
+        "BatchMode=yes",
+        "-p",
+        &port.to_string(),
+        &format!("{username}@{host}"),
+        command,
+    ])
+    .stdin(Stdio::null())
+    .output()
     .await
-    .map_err(|_| TaskError::TimedOut)?
-    .map_err(|error| TaskError::Failed(format!("tcp_probe failed: {error}")))?;
+    .map_err(|error| TaskError::Failed(format!("ssh_exec failed: {error}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(TaskError::Failed(format!(
+            "ssh_exec exited with {}",
+            output.status
+        )))
+    }
+}
+
+async fn execute_http_request(action: &str, params: &serde_json::Value) -> Result<(), TaskError> {
+    let explicit_url = params
+        .get("url")
+        .or_else(|| params.get("endpoint"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty());
+    let base_url = params
+        .get("base_url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty());
+    let path = params
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("/");
+    let derived_url = base_url.map(|base| {
+        format!(
+            "{}{}",
+            base.trim_end_matches('/'),
+            if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            }
+        )
+    });
+    let url = explicit_url
+        .or(derived_url.as_deref())
+        .ok_or_else(|| TaskError::Failed(format!("{action} requires url or base_url")))?;
+    let method = params
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("GET")
+        .parse::<reqwest::Method>()
+        .map_err(|error| TaskError::Failed(format!("{action} invalid method: {error}")))?;
+    let client = reqwest::Client::new();
+    let mut request = client.request(method, url);
+    if let Some(body) = params.get("body") {
+        request = request.json(body);
+    }
+    request
+        .send()
+        .await
+        .map_err(|error| TaskError::Failed(format!("{action} failed: {error}")))?;
+    Ok(())
+}
+
+async fn execute_serial_command(params: &serde_json::Value) -> Result<(), TaskError> {
+    let port = params
+        .get("port")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let baud = params
+        .get("baudrate")
+        .or_else(|| params.get("baud"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(115_200);
+    let input = params
+        .get("write")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .as_bytes()
+        .to_vec();
+    let params =
+        coglink_actions::parse_serial_params(port, u32::try_from(baud).unwrap_or(0), &input)
+            .map_err(|error| TaskError::Failed(error.to_string()))?;
+    let executable = std::env::var("COGLINK_PLINK_BIN").unwrap_or_else(|_| "plink.exe".into());
+    tokio::task::spawn_blocking(move || coglink_actions::execute_serial(executable, &params))
+        .await
+        .map_err(|error| TaskError::Failed(format!("serial_exec worker failed: {error}")))?
+        .map_err(|error| TaskError::Failed(error.to_string()))?;
     Ok(())
 }
 
@@ -573,6 +762,31 @@ mod tests {
         assert!(session.heartbeat_due(now + Duration::from_secs(1), Duration::from_millis(1)));
         session.record_heartbeat(now + Duration::from_secs(1));
         assert!(!session.heartbeat_due(now + Duration::from_secs(1), Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn advertises_python_remote_actions() {
+        let capabilities = edge_capabilities();
+        for action in [
+            "tcp_probe",
+            "exec",
+            "ssh_exec",
+            "http_request",
+            "crip_scan",
+            "crip_call",
+        ] {
+            assert!(capabilities.iter().any(|value| value == action));
+        }
+    }
+
+    #[tokio::test]
+    async fn executes_local_exec_action() {
+        execute_task(
+            "exec".into(),
+            serde_json::json!({"command": "printf coglink", "shell": true}),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

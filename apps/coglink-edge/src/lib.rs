@@ -11,6 +11,8 @@ use coglink_runner::{
     task_result_from_event, unsupported_task_result,
 };
 use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
+use sm2::{PublicKey, elliptic_curve::common::getrandom::SysRng, pke::EncryptingKey};
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -844,7 +846,9 @@ async fn execute_crip_request(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| TaskError::InvalidParams("CRIP requires password".into()))?;
     let op = params.get("op").and_then(serde_json::Value::as_str);
-    if action == "crip_call" && !matches!(op, Some("call" | "login" | "flow")) {
+    if action == "crip_call"
+        && !matches!(op, Some("call" | "login" | "threshold" | "batch" | "flow"))
+    {
         return Err(TaskError::InvalidParams(
             "crip_call requires a valid op".into(),
         ));
@@ -858,14 +862,16 @@ async fn execute_crip_request(
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|error| TaskError::Failed(format!("CRIP client failed: {error}")))?;
-    let public_path = if action == "crip_scan" {
-        "/mc/install_app_config"
-    } else {
-        "/um/get_public_key"
-    };
+    let public_path = "/um/get_public_key";
+    let user_agent = format!("coglink-edge/1.0 ({action})");
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(user_agent.as_bytes());
+    let fingerprint = hex::encode(fingerprint.finalize());
     let public = client
         .get(format!("{base}{public_path}"))
         .timeout(Duration::from_millis(timeout_ms))
+        .header("User-Agent", &user_agent)
+        .header("X-Fingerprint", &fingerprint)
         .send()
         .await
         .map_err(|error| TaskError::Failed(format!("CRIP public key request failed: {error}")))?;
@@ -879,15 +885,12 @@ async fn execute_crip_request(
                 .and_then(serde_json::Value::as_str)
         })
         .unwrap_or_default();
-    let encrypted_password = STANDARD.encode(format!("{public_key}:{password}"));
-    let login_path = if action == "crip_scan" {
-        "/app/main-app/user/login"
-    } else {
-        "/um/user/login"
-    };
+    let encrypted_password = sm2_encrypt_password(public_key, password)?;
+    let login_path = "/um/user/login";
     let login = client
         .post(format!("{base}{login_path}"))
         .timeout(Duration::from_millis(timeout_ms))
+        .header("User-Agent", &user_agent)
         .json(&serde_json::json!({"username": username, "password": encrypted_password}))
         .send()
         .await
@@ -919,13 +922,10 @@ async fn execute_crip_request(
     let mut request = client
         .request(method, format!("{base}{path}"))
         .bearer_auth(token)
-        .timeout(Duration::from_millis(timeout_ms));
+        .timeout(Duration::from_millis(timeout_ms))
+        .header("User-Agent", &user_agent);
     if let Some(body) = params.get("body") {
-        request = request.body(
-            body.as_str()
-                .ok_or_else(|| TaskError::InvalidParams("CRIP body must be a string".into()))?
-                .to_owned(),
-        );
+        request = request.json(body);
     }
     let response = request
         .send()
@@ -945,6 +945,18 @@ async fn execute_crip_request(
             .unwrap_or_else(|| serde_json::json!([]));
     }
     Ok(result)
+}
+
+fn sm2_encrypt_password(public_key: &str, password: &str) -> Result<String, TaskError> {
+    let bytes = hex::decode(public_key.trim_start_matches("0x"))
+        .or_else(|_| STANDARD.decode(public_key))
+        .map_err(|_| TaskError::Failed("CRIP public key is not valid SEC1 data".into()))?;
+    let public_key = PublicKey::from_sec1_bytes(&bytes)
+        .map_err(|_| TaskError::Failed("CRIP public key is not a valid SM2 key".into()))?;
+    let encrypted = EncryptingKey::new(public_key)
+        .encrypt(&mut SysRng, password.as_bytes())
+        .map_err(|_| TaskError::Failed("CRIP SM2 password encryption failed".into()))?;
+    Ok(STANDARD.encode(encrypted))
 }
 
 async fn execute_http_request(

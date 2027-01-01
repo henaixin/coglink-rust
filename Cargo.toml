@@ -28,6 +28,8 @@ version = "0.1.0"
 [workspace.dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
+hex = "0.4"
+sm2 = "0.14"
 serde = { version = "1", features = ["derive"] }
 axum = "0.8"
 serde_json = "1"

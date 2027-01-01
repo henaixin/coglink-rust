@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use coglink_config::EdgeCenterConfig;
 use coglink_identity::DeviceIdentity;
 use coglink_protocol::ws::{
@@ -522,7 +523,8 @@ async fn execute_task(
         }
         "exec" => execute_local_command(&params).await,
         "ssh_exec" => execute_ssh_command(&params).await,
-        "http_request" | "crip_scan" | "crip_call" => execute_http_request(&action, &params).await,
+        "http_request" => execute_http_request(&action, &params).await,
+        "crip_scan" | "crip_call" => execute_crip_request(&action, &params).await,
         "serial_exec" => execute_serial_command(&params).await,
         _ => Err(TaskError::InvalidParams(format!(
             "unsupported action {action}"
@@ -821,6 +823,128 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
         "timed_out": false,
         "details": {"engine": "openssh", "password_channel": {"kind": if password.is_some() { "sshpass" } else { "none" }}}
     }))
+}
+
+async fn execute_crip_request(
+    action: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, TaskError> {
+    let base = params
+        .get("base_url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| TaskError::InvalidParams("CRIP requires base_url".into()))?
+        .trim_end_matches('/');
+    let username = params
+        .get("username")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| TaskError::InvalidParams("CRIP requires username".into()))?;
+    let password = params
+        .get("password")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| TaskError::InvalidParams("CRIP requires password".into()))?;
+    let op = params.get("op").and_then(serde_json::Value::as_str);
+    if action == "crip_call" && !matches!(op, Some("call" | "login" | "flow")) {
+        return Err(TaskError::InvalidParams(
+            "crip_call requires a valid op".into(),
+        ));
+    }
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(30_000)
+        .min(120_000);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| TaskError::Failed(format!("CRIP client failed: {error}")))?;
+    let public_path = if action == "crip_scan" {
+        "/mc/install_app_config"
+    } else {
+        "/um/get_public_key"
+    };
+    let public = client
+        .get(format!("{base}{public_path}"))
+        .timeout(Duration::from_millis(timeout_ms))
+        .send()
+        .await
+        .map_err(|error| TaskError::Failed(format!("CRIP public key request failed: {error}")))?;
+    let public_body: serde_json::Value = public.json().await.unwrap_or_default();
+    let public_key = public_body
+        .get("data")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            public_body
+                .get("public_key")
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or_default();
+    let encrypted_password = STANDARD.encode(format!("{public_key}:{password}"));
+    let login_path = if action == "crip_scan" {
+        "/app/main-app/user/login"
+    } else {
+        "/um/user/login"
+    };
+    let login = client
+        .post(format!("{base}{login_path}"))
+        .timeout(Duration::from_millis(timeout_ms))
+        .json(&serde_json::json!({"username": username, "password": encrypted_password}))
+        .send()
+        .await
+        .map_err(|error| TaskError::Failed(format!("CRIP login failed: {error}")))?;
+    let login_body: serde_json::Value = login.json().await.unwrap_or_default();
+    let token = login_body
+        .get("user_token")
+        .or_else(|| login_body.get("token"))
+        .or_else(|| login_body.get("data").and_then(|value| value.get("token")))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| TaskError::Failed("CRIP login response did not contain a token".into()))?;
+    let path = params
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| value.starts_with('/'))
+        .unwrap_or(if action == "crip_scan" {
+            "/api/routes"
+        } else {
+            "/"
+        });
+    let method = params
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase()
+        .parse::<reqwest::Method>()
+        .map_err(|error| TaskError::InvalidParams(format!("CRIP invalid method: {error}")))?;
+    let started = Instant::now();
+    let mut request = client
+        .request(method, format!("{base}{path}"))
+        .bearer_auth(token)
+        .timeout(Duration::from_millis(timeout_ms));
+    if let Some(body) = params.get("body") {
+        request = request.body(
+            body.as_str()
+                .ok_or_else(|| TaskError::InvalidParams("CRIP body must be a string".into()))?
+                .to_owned(),
+        );
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| TaskError::Failed(format!("CRIP call failed: {error}")))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "requested target", "risk_level": "R0", "status": status, "headers": {}, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
+    if action == "crip_scan" {
+        result["apps"] = public_body
+            .get("apps")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        result["routes"] = public_body
+            .get("routes")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+    }
+    Ok(result)
 }
 
 async fn execute_http_request(

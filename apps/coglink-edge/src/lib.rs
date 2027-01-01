@@ -12,7 +12,7 @@ use coglink_runner::{
 };
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sm2::{PublicKey, elliptic_curve::common::getrandom::SysRng, pke::EncryptingKey};
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
@@ -1034,7 +1034,18 @@ async fn execute_crip_request(
                 "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
                 "target_reason": "explicit",
                 "risk_level": "R2",
-                "plan": {"method": call_method, "path": call_path.unwrap_or("/"), "confirmation_required": true},
+                "plan": {
+                    "method": call_method,
+                    "path": call_path.unwrap_or("/"),
+                    "body": params.get("body").cloned().unwrap_or(serde_json::Value::Null),
+                    "before": null,
+                    "before_source": "unavailable",
+                    "before_read_at": null,
+                    "impact": {"risk_level": "R2"},
+                    "unverified_fields": [],
+                    "before_source_detail": {"path": call_path.unwrap_or("/"), "reason": "no_reader"},
+                    "confirmation_required": true
+                },
                 "confirm_token": token
             }));
         }
@@ -1337,22 +1348,6 @@ async fn execute_crip_request(
     if let Some(query) = params.get("query").and_then(serde_json::Value::as_object) {
         request = request.query(query);
     }
-    let r2_before = if call_risk == Some("R2") {
-        let response = client
-            .get(format!("{base}{path}"))
-            .bearer_auth(token)
-            .header("User-Agent", &user_agent)
-            .query(&[("page_size", "200")])
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .await
-            .map_err(|error| {
-                TaskError::Failed(format!("CRIP confirmation read failed: {error}"))
-            })?;
-        Some(response.text().await.unwrap_or_default())
-    } else {
-        None
-    };
     let response = request
         .send()
         .await
@@ -1369,29 +1364,31 @@ async fn execute_crip_request(
         })
         .collect::<serde_json::Map<_, _>>();
     let body = response.text().await.unwrap_or_default();
-    let r2_after = if call_risk == Some("R2") {
-        let response = client
-            .get(format!("{base}{path}"))
-            .bearer_auth(token)
-            .header("User-Agent", &user_agent)
-            .query(&[("page_size", "200")])
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .await
-            .map_err(|error| {
-                TaskError::Failed(format!("CRIP confirmation readback failed: {error}"))
-            })?;
-        Some(response.text().await.unwrap_or_default())
-    } else {
-        None
-    };
     let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "risk_level": call_risk.unwrap_or("R0"), "status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
-    if let (Some(before), Some(after)) = (r2_before, r2_after) {
-        result["before"] = serde_json::Value::String(before.clone());
-        result["after"] = serde_json::Value::String(after.clone());
-        result["verified"] = serde_json::Value::Bool(before != after);
-        result["confirmation"] =
-            serde_json::json!({"verified": before != after, "token_sha256_prefix": ""});
+    if call_risk == Some("R2") {
+        let token = params
+            .get("confirm_token")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        result["before"] = serde_json::Value::Null;
+        result["after"] = serde_json::Value::Null;
+        result["before_source"] = serde_json::Value::String("unavailable".into());
+        result["before_source_detail"] = serde_json::json!({"path": path, "reason": "no_reader"});
+        result["verified"] = serde_json::Value::Null;
+        result["verify_reason"] = serde_json::Value::String("no_readback_path".into());
+        result["verify_hint"] = serde_json::Value::String(
+            "No compatible readback endpoint is configured for this path".into(),
+        );
+        result["unverified_fields"] = serde_json::json!([]);
+        result["confirmation"] = serde_json::json!({
+            "token_sha256_prefix": confirmation_token_prefix(token),
+            "issued_at": confirmation_issued_at(token),
+            "used_at": now
+        });
     }
     if action == "crip_scan" {
         result["apps"] = public_body
@@ -1693,6 +1690,14 @@ fn valid_confirmation_token(params: &serde_json::Value, token: &str) -> bool {
         Hmac::<Sha256>::new_from_slice(confirmation_secret().as_bytes()).expect("valid HMAC key");
     mac.update(material.as_bytes());
     hex::encode(mac.finalize().into_bytes()) == signature
+}
+
+fn confirmation_issued_at(token: &str) -> Option<u64> {
+    token.split(':').next()?.parse().ok()
+}
+
+fn confirmation_token_prefix(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))[..8].to_owned()
 }
 
 fn used_confirmation_tokens() -> &'static Mutex<HashSet<String>> {

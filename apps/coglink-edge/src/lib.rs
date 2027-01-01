@@ -1,8 +1,13 @@
 use coglink_config::EdgeCenterConfig;
 use coglink_identity::DeviceIdentity;
 use coglink_protocol::WsRole;
-use coglink_protocol::ws::RegisterMessage;
+use coglink_protocol::ws::{
+    PingMessage, PongMessage, RegisterMessage, RegisteredMessage, WsMessageType,
+};
+use futures_util::{SinkExt, StreamExt};
 use std::time::{Duration, Instant};
+use tokio::time::timeout;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,12 +65,15 @@ impl EdgeSession {
     pub fn begin_register(&mut self) -> RegisterMessage {
         self.state = ConnectionState::Registering;
         self.register_started = Some(Instant::now());
-        RegisterMessage::new(
+        let mut message = RegisterMessage::new(
             Uuid::new_v4().to_string(),
             WsRole::Edge,
             self.identity.device_id.clone(),
             self.identity.device_secret.clone(),
-        )
+        );
+        message.capabilities = edge_capabilities();
+        message.client_version = Some(env!("CARGO_PKG_VERSION").into());
+        message
     }
 
     pub fn mark_registered(&mut self) {
@@ -76,10 +84,15 @@ impl EdgeSession {
     }
 
     pub fn mark_disconnected(&mut self) {
+        let was_registered = self.state == ConnectionState::Registered;
         self.state = ConnectionState::Disconnected;
         self.register_started = None;
         self.last_heartbeat = None;
-        self.next_delay = self.next_delay.saturating_mul(2).min(self.policy.maximum);
+        self.next_delay = if was_registered {
+            self.policy.minimum
+        } else {
+            self.next_delay.saturating_mul(2).min(self.policy.maximum)
+        };
     }
 
     pub fn reconnect_delay(&self) -> Duration {
@@ -105,6 +118,169 @@ impl EdgeSession {
             self.last_heartbeat = Some(now);
         }
     }
+
+    pub async fn run_forever(
+        &mut self,
+        url: &str,
+        heartbeat_interval: Duration,
+    ) -> Result<(), EdgeTransportError> {
+        let mut first_attempt = true;
+        loop {
+            if !first_attempt {
+                tokio::time::sleep(self.reconnect_delay()).await;
+            }
+            first_attempt = false;
+            match EdgeTransport::connect(url, self).await {
+                Ok(mut transport) => {
+                    let _ = transport
+                        .run_until_disconnect(self, heartbeat_interval)
+                        .await;
+                }
+                Err(error) => {
+                    self.mark_disconnected();
+                    if matches!(error, EdgeTransportError::Serialization(_)) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn edge_capabilities() -> Vec<String> {
+    let mut capabilities = coglink_actions::capabilities();
+    capabilities.push(format!("agent_version={}", env!("CARGO_PKG_VERSION")));
+    capabilities
+}
+
+#[derive(Debug)]
+pub enum EdgeTransportError {
+    Connect(String),
+    Timeout,
+    Protocol(String),
+    Serialization(String),
+}
+
+pub struct EdgeTransport {
+    writer: futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+    reader: futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >,
+}
+
+impl EdgeTransport {
+    pub async fn connect(url: &str, session: &mut EdgeSession) -> Result<Self, EdgeTransportError> {
+        let (stream, _) = timeout(session.policy.register_timeout, connect_async(url))
+            .await
+            .map_err(|_| EdgeTransportError::Timeout)?
+            .map_err(|error| EdgeTransportError::Connect(error.to_string()))?;
+        let (writer, reader) = stream.split();
+        let mut transport = Self { writer, reader };
+        let register = session.begin_register();
+        transport.send_json(&register).await?;
+        loop {
+            let message = timeout(session.policy.register_timeout, transport.reader.next())
+                .await
+                .map_err(|_| EdgeTransportError::Timeout)?
+                .ok_or_else(|| {
+                    EdgeTransportError::Connect("center closed registration socket".into())
+                })?
+                .map_err(|error| EdgeTransportError::Connect(error.to_string()))?;
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+            let message_type = frame_type(&frame)?;
+            match message_type {
+                WsMessageType::Registered => {
+                    let registered: RegisteredMessage = serde_json::from_str(&text)
+                        .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+                    if !registered.ok {
+                        return Err(EdgeTransportError::Protocol(
+                            "center rejected registration".into(),
+                        ));
+                    }
+                    session.mark_registered();
+                    return Ok(transport);
+                }
+                WsMessageType::Ping => {
+                    let ping: PingMessage = serde_json::from_str(&text)
+                        .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+                    transport
+                        .send_json(&PongMessage::new(ping.request_id, ping.ts))
+                        .await?;
+                }
+                WsMessageType::Error => {
+                    return Err(EdgeTransportError::Protocol(text.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn send_json<T: serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), EdgeTransportError> {
+        let text = serde_json::to_string(value)
+            .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+        self.writer
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|error| EdgeTransportError::Connect(error.to_string()))
+    }
+
+    pub async fn run_until_disconnect(
+        &mut self,
+        session: &mut EdgeSession,
+        heartbeat_interval: Duration,
+    ) -> Result<(), EdgeTransportError> {
+        loop {
+            let message = timeout(heartbeat_interval, self.reader.next()).await;
+            match message {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let frame: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+                    if frame_type(&frame)? == WsMessageType::Ping {
+                        let ping: PingMessage = serde_json::from_str(&text).map_err(|error| {
+                            EdgeTransportError::Serialization(error.to_string())
+                        })?;
+                        self.send_json(&PongMessage::new(ping.request_id, ping.ts))
+                            .await?;
+                    }
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                    session.mark_disconnected();
+                    return Ok(());
+                }
+                Ok(Some(Err(error))) => {
+                    session.mark_disconnected();
+                    return Err(EdgeTransportError::Connect(error.to_string()));
+                }
+                Err(_) => {
+                    self.writer
+                        .send(Message::Ping(Vec::new().into()))
+                        .await
+                        .map_err(|error| EdgeTransportError::Connect(error.to_string()))?;
+                    session.record_heartbeat(Instant::now());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn frame_type(frame: &serde_json::Value) -> Result<WsMessageType, EdgeTransportError> {
+    serde_json::from_value(frame.get("type").cloned().unwrap_or_default())
+        .map_err(|error| EdgeTransportError::Serialization(error.to_string()))
 }
 
 #[cfg(test)]
@@ -114,8 +290,12 @@ mod tests {
     fn identity() -> DeviceIdentity {
         DeviceIdentity {
             device_id: "edge-1".into(),
+            device_code: "ABCD-1234-5678".into(),
             device_secret: "secret".into(),
+            center_url: None,
+            enrolled_at: None,
             local_password: "password".into(),
+            extra: Default::default(),
         }
     }
 
@@ -134,12 +314,23 @@ mod tests {
         assert_eq!(message.entity_id, "edge-1");
         assert_eq!(message.secret.exposed(), "secret");
         assert_eq!(message.role, WsRole::Edge);
+        assert!(
+            message
+                .capabilities
+                .iter()
+                .any(|value| value.starts_with("os="))
+        );
+        assert!(message.client_version.is_some());
         assert_eq!(session.state(), ConnectionState::Registering);
     }
 
     #[test]
     fn reconnect_backoff_grows_and_resets_after_registration() {
         let mut session = EdgeSession::new(identity(), policy());
+        session.begin_register();
+        session.mark_registered();
+        session.mark_disconnected();
+        assert_eq!(session.reconnect_delay(), Duration::from_millis(10));
         session.begin_register();
         session.mark_disconnected();
         assert_eq!(session.reconnect_delay(), Duration::from_millis(20));
@@ -161,5 +352,40 @@ mod tests {
         assert!(session.heartbeat_due(now + Duration::from_secs(1), Duration::from_millis(1)));
         session.record_heartbeat(now + Duration::from_secs(1));
         assert!(!session.heartbeat_due(now + Duration::from_secs(1), Duration::from_millis(1)));
+    }
+
+    #[tokio::test]
+    async fn connects_and_registers_over_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(Message::Text(frame))) = socket.next().await else {
+                panic!("missing register frame")
+            };
+            let register: RegisterMessage = serde_json::from_str(&frame).unwrap();
+            assert_eq!(register.role, WsRole::Edge);
+            let response = RegisteredMessage::new(
+                register.request_id,
+                true,
+                coglink_protocol::ws::PROTOCOL_VERSION,
+                "2027-01-01T00:00:00Z",
+                Some(30_000),
+                None,
+            );
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&response).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut session = EdgeSession::new(identity(), policy());
+        let _transport = EdgeTransport::connect(&format!("ws://{address}"), &mut session)
+            .await
+            .unwrap();
+        assert_eq!(session.state(), ConnectionState::Registered);
+        server.await.unwrap();
     }
 }

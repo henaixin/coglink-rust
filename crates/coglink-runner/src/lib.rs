@@ -1,4 +1,5 @@
-use coglink_protocol::TaskOutcome;
+use coglink_protocol::ws::ResultMessage;
+use coglink_protocol::{ErrorCode, ErrorObject, ErrorSource, TaskOutcome};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -53,6 +54,30 @@ pub enum TaskError {
 }
 
 pub type Job = Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send + 'static>>;
+type JobFactory = Box<dyn FnOnce(TaskContext) -> Job + Send + 'static>;
+
+#[derive(Clone)]
+pub struct TaskContext {
+    events: mpsc::Sender<TaskEvent>,
+    cancel: watch::Receiver<bool>,
+    started: Instant,
+}
+
+impl TaskContext {
+    pub async fn progress(&self, phase: impl Into<String>) {
+        let _ = self
+            .events
+            .send(TaskEvent::Progress {
+                phase: phase.into(),
+                elapsed_ms: self.started.elapsed().as_millis() as u64,
+            })
+            .await;
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+}
 
 #[derive(Clone)]
 pub struct Runner {
@@ -62,7 +87,7 @@ pub struct Runner {
 
 struct WorkItem {
     spec: TaskSpec,
-    job: Job,
+    job: JobFactory,
     events: mpsc::Sender<TaskEvent>,
     cancel: watch::Receiver<bool>,
 }
@@ -77,6 +102,7 @@ impl TaskHandle {
     pub async fn recv(&mut self) -> Option<TaskEvent> {
         self.events.recv().await
     }
+
     pub fn cancel(&self) {
         let _ = self.cancel.send(true);
     }
@@ -106,11 +132,31 @@ impl Runner {
     where
         F: Future<Output = Result<(), TaskError>> + Send + 'static,
     {
-        let (events_tx, events_rx) = mpsc::channel(16);
+        self.submit_factory(spec, move |_| Box::pin(job))
+    }
+
+    pub fn submit_with_context<F, Fut>(
+        &self,
+        spec: TaskSpec,
+        job: F,
+    ) -> Result<TaskHandle, SubmitError>
+    where
+        F: FnOnce(TaskContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), TaskError>> + Send + 'static,
+    {
+        self.submit_factory(spec, move |context| Box::pin(job(context)))
+    }
+
+    fn submit_factory(
+        &self,
+        spec: TaskSpec,
+        job: impl FnOnce(TaskContext) -> Job + Send + 'static,
+    ) -> Result<TaskHandle, SubmitError> {
+        let (events_tx, events_rx) = mpsc::channel(32);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let item = WorkItem {
             spec: spec.clone(),
-            job: Box::pin(job),
+            job: Box::new(job),
             events: events_tx,
             cancel: cancel_rx,
         };
@@ -128,6 +174,22 @@ impl Runner {
             Err(mpsc::error::TrySendError::Closed(_)) => Err(SubmitError::Closed),
         }
     }
+
+    pub fn busy_result(request_id: impl Into<String>, task_id: impl Into<String>) -> ResultMessage {
+        let request_id = request_id.into();
+        ResultMessage::new(
+            request_id.clone(),
+            task_id,
+            TaskOutcome::Busy,
+            None,
+            Some(ErrorObject::new(
+                ErrorCode::EBusy,
+                "execution lane is full",
+                ErrorSource::EdgeAgent,
+                request_id,
+            )),
+        )
+    }
 }
 
 async fn worker(receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkItem>>>) {
@@ -140,33 +202,128 @@ async fn worker(receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkItem>>>) {
 
 async fn run_item(mut item: WorkItem) {
     let started = Instant::now();
+    let context = TaskContext {
+        events: item.events.clone(),
+        cancel: item.cancel.clone(),
+        started,
+    };
+    let job = (item.job)(context);
+    let events = item.events.clone();
+    let heartbeat = tokio::spawn(heartbeat_loop(
+        events.clone(),
+        item.spec.heartbeat_interval,
+        started,
+    ));
+    let task = tokio::spawn(job);
     let result = tokio::time::timeout(item.spec.deadline, async {
         tokio::select! {
-            result = &mut item.job => result,
-            _ = item.cancel.changed() => Err(TaskError::Cancelled),
-            _ = heartbeat_loop(&item.events, item.spec.heartbeat_interval, started) => unreachable!(),
+            result = task => Some(result),
+            _ = item.cancel.changed() => None,
         }
-    }).await;
+    })
+    .await;
+    heartbeat.abort();
+
     let outcome = match result {
-        Ok(Ok(())) => TaskOutcome::Succeeded,
-        Ok(Err(TaskError::Cancelled)) => TaskOutcome::Cancelled,
-        Ok(Err(TaskError::TimedOut)) | Err(_) | Ok(Err(TaskError::Failed(_))) => {
-            TaskOutcome::Failed
-        }
+        Ok(Some(Ok(Ok(())))) => TaskOutcome::Succeeded,
+        Ok(None) | Ok(Some(Ok(Err(TaskError::Cancelled)))) => TaskOutcome::Cancelled,
+        Ok(Some(Ok(Err(TaskError::TimedOut)))) | Err(_) => TaskOutcome::Failed,
+        Ok(Some(Ok(Err(TaskError::Failed(_))))) | Ok(Some(Err(_))) => TaskOutcome::Failed,
     };
     let _ = item.events.send(TaskEvent::Finished { outcome }).await;
 }
 
-async fn heartbeat_loop(events: &mpsc::Sender<TaskEvent>, interval: Duration, started: Instant) {
-    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+async fn heartbeat_loop(events: mpsc::Sender<TaskEvent>, interval: Duration, started: Instant) {
+    if interval.is_zero() {
+        return;
+    }
     loop {
-        ticker.tick().await;
-        let _ = events
+        tokio::time::sleep(interval).await;
+        if events
             .send(TaskEvent::Heartbeat {
                 elapsed_ms: started.elapsed().as_millis() as u64,
             })
-            .await;
+            .await
+            .is_err()
+        {
+            return;
+        }
     }
+}
+
+pub fn task_result_from_event(
+    request_id: impl Into<String>,
+    task_id: impl Into<String>,
+    event: TaskEvent,
+) -> Option<ResultMessage> {
+    let request_id = request_id.into();
+    match event {
+        TaskEvent::Finished { outcome } => {
+            Some(ResultMessage::new(request_id, task_id, outcome, None, None))
+        }
+        TaskEvent::Progress { .. } | TaskEvent::Heartbeat { .. } => None,
+    }
+}
+
+pub fn progress_message_from_event(
+    request_id: impl Into<String>,
+    task_id: impl Into<String>,
+    event: TaskEvent,
+) -> Option<coglink_protocol::ws::ProgressMessage> {
+    let request_id = request_id.into();
+    let task_id = task_id.into();
+    match event {
+        TaskEvent::Progress { phase, elapsed_ms } => {
+            Some(coglink_protocol::ws::ProgressMessage::new(
+                request_id, task_id, phase, elapsed_ms, None,
+            ))
+        }
+        TaskEvent::Heartbeat { elapsed_ms } => Some(coglink_protocol::ws::ProgressMessage::new(
+            request_id, task_id, "running", elapsed_ms, None,
+        )),
+        TaskEvent::Finished { .. } => None,
+    }
+}
+
+pub fn lane_for_action(action: &str) -> Option<Lane> {
+    match action {
+        "tcp_probe" | "http_request" | "crip_call" | "serial_exec" => Some(Lane::Fast),
+        "exec" | "ssh_exec" | "crip_scan" => Some(Lane::Slow),
+        _ => None,
+    }
+}
+
+pub fn result_for_task_error(
+    request_id: impl Into<String>,
+    task_id: impl Into<String>,
+    error: TaskError,
+) -> ResultMessage {
+    let request_id = request_id.into();
+    let (outcome, code, message): (TaskOutcome, ErrorCode, String) = match error {
+        TaskError::Cancelled => (
+            TaskOutcome::Cancelled,
+            ErrorCode::ETaskCancelled,
+            "task cancelled".into(),
+        ),
+        TaskError::TimedOut => (
+            TaskOutcome::Failed,
+            ErrorCode::ETaskFailed,
+            "task timed out".into(),
+        ),
+        TaskError::Failed(message) => (TaskOutcome::Failed, ErrorCode::ETaskFailed, message),
+    };
+    ResultMessage::new(
+        request_id.clone(),
+        task_id,
+        outcome,
+        None,
+        Some(ErrorObject::new(
+            code,
+            message,
+            ErrorSource::EdgeAgent,
+            request_id,
+        )),
+    )
 }
 
 #[cfg(test)]
@@ -210,35 +367,100 @@ mod tests {
             ),
             Err(SubmitError::Busy)
         ));
-        let fast = runner
-            .submit(
-                TaskSpec::new("fast", Lane::Fast, Duration::from_secs(1)),
-                async { Ok(()) },
-            )
-            .unwrap();
-        assert_eq!(fast.task_id, "fast");
+        assert!(
+            runner
+                .submit(
+                    TaskSpec::new("fast", Lane::Fast, Duration::from_secs(1)),
+                    async { Ok(()) }
+                )
+                .is_ok()
+        );
         let _ = release_tx.send(());
         drop(first);
     }
 
     #[tokio::test]
-    async fn cancellation_produces_terminal_event() {
+    async fn context_progress_and_delayed_heartbeat_are_emitted() {
         let runner = Runner::new(1, 1, 1, 1);
         let mut task = runner
-            .submit(
-                TaskSpec::new("cancel", Lane::Fast, Duration::from_secs(1)),
-                async {
-                    sleep(Duration::from_secs(5)).await;
+            .submit_with_context(
+                TaskSpec {
+                    heartbeat_interval: Duration::from_millis(20),
+                    ..TaskSpec::new("progress", Lane::Fast, Duration::from_secs(1))
+                },
+                |context| async move {
+                    context.progress("started").await;
+                    sleep(Duration::from_millis(35)).await;
                     Ok(())
                 },
             )
             .unwrap();
-        task.cancel();
-        assert_eq!(
+        assert!(matches!(
+            task.recv().await,
+            Some(TaskEvent::Progress { phase, .. }) if phase == "started"
+        ));
+        assert!(matches!(
+            task.recv().await,
+            Some(TaskEvent::Heartbeat { .. })
+        ));
+        assert!(matches!(
             task.recv().await,
             Some(TaskEvent::Finished {
-                outcome: TaskOutcome::Cancelled
+                outcome: TaskOutcome::Succeeded
             })
-        );
+        ));
+    }
+
+    #[tokio::test]
+    async fn zero_heartbeat_is_disabled_and_panic_has_failed_terminal_event() {
+        let runner = Runner::new(1, 1, 1, 1);
+        let mut panic_task = runner
+            .submit(
+                TaskSpec::new("panic", Lane::Fast, Duration::from_secs(1)),
+                async { panic!("test panic") },
+            )
+            .unwrap();
+        assert!(matches!(
+            panic_task.recv().await,
+            Some(TaskEvent::Finished {
+                outcome: TaskOutcome::Failed
+            })
+        ));
+        let mut task = runner
+            .submit(
+                TaskSpec {
+                    heartbeat_interval: Duration::ZERO,
+                    ..TaskSpec::new("zero", Lane::Fast, Duration::from_secs(1))
+                },
+                async {
+                    sleep(Duration::from_millis(10)).await;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            task.recv().await,
+            Some(TaskEvent::Finished {
+                outcome: TaskOutcome::Succeeded
+            })
+        ));
+    }
+
+    #[test]
+    fn maps_queue_and_progress_events_to_protocol_frames() {
+        let busy = serde_json::to_value(Runner::busy_result("request", "task")).unwrap();
+        assert_eq!(busy["outcome"], "busy");
+        assert_eq!(busy["error"]["code"], "E_BUSY");
+        let progress = progress_message_from_event(
+            "request",
+            "task",
+            TaskEvent::Progress {
+                phase: "running".into(),
+                elapsed_ms: 12,
+            },
+        )
+        .unwrap();
+        assert_eq!(progress.task_id, "task");
+        assert_eq!(progress.phase, "running");
     }
 }

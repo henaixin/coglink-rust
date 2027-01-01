@@ -11,7 +11,7 @@ use coglink_storage_sqlite::StoredDocument;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
@@ -56,8 +56,8 @@ pub struct ClientRuntime {
     sessions: BTreeMap<String, Session>,
     embedding: coglink_kb_local::RemoteQueryEmbeddingClient,
     active_conn_id: Option<String>,
-    pending_paths: std::collections::BTreeSet<String>,
-    reindexed_once: bool,
+    pending_added: std::collections::BTreeSet<String>,
+    pending_modified: std::collections::BTreeSet<String>,
 }
 
 struct Session {
@@ -107,8 +107,8 @@ impl ClientRuntime {
             sessions: BTreeMap::new(),
             embedding,
             active_conn_id: None,
-            pending_paths: std::collections::BTreeSet::new(),
-            reindexed_once: false,
+            pending_added: std::collections::BTreeSet::new(),
+            pending_modified: std::collections::BTreeSet::new(),
         })
     }
 
@@ -295,12 +295,13 @@ impl ClientRuntime {
                     embedding: None,
                 };
                 current.insert(relative.clone());
-                if self.reindexed_once
-                    && before
-                        .get(&relative)
-                        .is_none_or(|old| old.content != content)
+                if !before.contains_key(&relative) {
+                    self.pending_added.insert(relative.clone());
+                } else if before
+                    .get(&relative)
+                    .is_some_and(|old| old.content != content)
                 {
-                    self.pending_paths.insert(relative.clone());
+                    self.pending_modified.insert(relative.clone());
                 }
                 if self.index.store_mut().upsert(&document).is_ok() {
                     indexed += 1;
@@ -314,9 +315,9 @@ impl ClientRuntime {
             .collect::<Vec<_>>()
         {
             let _ = self.index.store_mut().remove_document(&path);
-            self.pending_paths.remove(&path);
+            self.pending_added.remove(&path);
+            self.pending_modified.remove(&path);
         }
-        self.reindexed_once = true;
         let mut status = self.kb_status();
         status["reindexed_files"] = json!(indexed);
         status["markdown_files"] = json!(indexed);
@@ -376,14 +377,18 @@ impl ClientRuntime {
                 state.deleted.push(path.clone());
             }
         }
-        for path in &self.pending_paths {
-            if !state.added.contains(path)
-                && !state.modified.contains(path)
-                && !state.deleted.contains(path)
-            {
-                state.modified.push(path.clone());
-            }
-        }
+        state.added.extend(
+            self.pending_added
+                .iter()
+                .filter(|path| !state.deleted.contains(*path))
+                .cloned(),
+        );
+        state.modified.extend(
+            self.pending_modified
+                .iter()
+                .filter(|path| !state.deleted.contains(*path))
+                .cloned(),
+        );
         state
     }
 
@@ -503,19 +508,7 @@ impl ClientRuntime {
             return error_result(ErrorCode::EPayloadTooLarge, "source exceeds 20 MiB");
         }
         let content = if extension == "pdf" {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut extracted = Vec::new();
-            let mut rest = text.as_ref();
-            while let Some(start) = rest.find('(') {
-                rest = &rest[start + 1..];
-                if let Some(end) = rest.find(')') {
-                    extracted.push(&rest[..end]);
-                    rest = &rest[end + 1..];
-                } else {
-                    break;
-                }
-            }
-            extracted.join(" ")
+            extract_pdf_text(&bytes)
         } else if extension == "docx" || extension == "pptx" {
             let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())) else {
                 return error_result(ErrorCode::EExtractFailed, "document extraction failed");
@@ -1198,6 +1191,54 @@ fn strip_html(input: &str) -> String {
         }
     }
     output.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn extract_pdf_text(bytes: &[u8]) -> String {
+    let mut streams = Vec::new();
+    let mut cursor = bytes;
+    while let Some(start) = cursor.windows(6).position(|window| window == b"stream") {
+        cursor = &cursor[start + 6..];
+        if cursor.starts_with(b"\r\n") {
+            cursor = &cursor[2..];
+        } else if cursor.starts_with(b"\n") {
+            cursor = &cursor[1..];
+        }
+        let Some(end) = cursor.windows(9).position(|window| window == b"endstream") else {
+            break;
+        };
+        let stream = &cursor[..end];
+        let mut decoded = Vec::new();
+        if flate2::read::ZlibDecoder::new(stream)
+            .read_to_end(&mut decoded)
+            .is_ok()
+        {
+            streams.push(String::from_utf8_lossy(&decoded).into_owned());
+        } else {
+            streams.push(String::from_utf8_lossy(stream).into_owned());
+        }
+        cursor = &cursor[end + 9..];
+    }
+    if streams.is_empty() {
+        streams.push(String::from_utf8_lossy(bytes).into_owned());
+    }
+    let mut extracted = Vec::new();
+    for text in streams {
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find('(') {
+            rest = &rest[start + 1..];
+            if let Some(end) = rest.find(')') {
+                extracted.push(rest[..end].to_owned());
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    let result = extracted.join(" ");
+    if result.is_empty() {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        result
+    }
 }
 fn knowledge_root(config: &ClientRuntimeConfig) -> std::path::PathBuf {
     std::env::var("COGLINK_KB_PATH")

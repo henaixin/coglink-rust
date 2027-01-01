@@ -12,6 +12,7 @@ coglink-kb-local = { path = "../../crates/coglink-kb-local" }
 coglink-kb-tokenizer = { path = "../../crates/coglink-kb-tokenizer" }
 coglink-storage-sqlite = { path = "../../crates/coglink-storage-sqlite" }
 futures-util.workspace = true
+flate2.workspace = true
 md-5.workspace = true
 zip = "2"
 reqwest.workspace = true

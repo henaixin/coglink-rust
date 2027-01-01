@@ -979,6 +979,7 @@ dependencies = [
  "coglink-kb-tokenizer",
  "coglink-protocol",
  "coglink-storage-sqlite",
+ "flate2",
  "futures-util",
  "md-5 0.10.6",
  "reqwest",

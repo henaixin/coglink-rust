@@ -401,11 +401,21 @@ async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
                     "",
                 )),
             );
-            if finish_task(&state, &result).await.is_ok() {
-                state.hub.lock().await.tasks.remove(&task_id);
+            let mut persisted = false;
+            for _ in 0..10 {
+                if finish_task(&state, &result).await.is_ok() {
+                    persisted = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            state.hub.lock().await.tasks.remove(&task_id);
+            if persisted {
                 let _ = route.client.send(Message::Text(
                     serde_json::to_string(&result).unwrap().into(),
                 ));
+            } else {
+                let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task timeout persistence failed","retryable":true}}).to_string().into()));
             }
         }
     });
@@ -692,6 +702,42 @@ fn router(state: AppState) -> Router {
 
 #[tokio::main]
 async fn main() {
+    let arguments = std::env::args().collect::<Vec<_>>();
+    if arguments.get(1).map(String::as_str) == Some("db")
+        && arguments.get(2).map(String::as_str) == Some("upgrade")
+    {
+        let Some(config_path) = arguments
+            .windows(2)
+            .find(|pair| pair[0] == "--config")
+            .map(|pair| pair[1].clone())
+        else {
+            eprintln!("db upgrade requires --config <path>");
+            std::process::exit(2);
+        };
+        let database_url = match database_url_from_file(&config_path) {
+            Ok(url) => url,
+            Err(error) => {
+                eprintln!("db upgrade configuration error: {error}");
+                std::process::exit(2);
+            }
+        };
+        match PgStorage::connect(&database_url, 5).await {
+            Ok(storage) => match storage.migrate().await {
+                Ok(()) => {
+                    println!("database migration complete");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("database migration failed: {error}");
+                    std::process::exit(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("database connection failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let config = RuntimeConfig::default();
     let (center, site_id) = load_config(&config.environment);
     let settings = EmbeddingSettings {
@@ -747,6 +793,18 @@ async fn main() {
     )
     .await
     .expect("serve Center HTTP routes");
+}
+
+fn database_url_from_file(path: &str) -> Result<String, String> {
+    let yaml = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(&yaml).map_err(|error| error.to_string())?;
+    value
+        .get("database")
+        .and_then(|database| database.get("url"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "database.url is required".into())
 }
 
 fn load_config(environment: &str) -> (CenterConfig, String) {

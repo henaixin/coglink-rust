@@ -63,6 +63,12 @@ fi
 if [[ -z "${COGLINK_SESSION_SECRET:-}" || "$COGLINK_SESSION_SECRET" == "replace-with-a-long-random-secret" ]]; then
     write_env_value COGLINK_SESSION_SECRET "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 fi
+if [[ -z "${COGLINK_CLIENT_SECRET:-}" || "$COGLINK_CLIENT_SECRET" == "replace-with-a-long-client-secret" ]]; then
+    write_env_value COGLINK_CLIENT_SECRET "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+fi
+if [[ -z "${COGLINK_EDGE_ENROLL_TOKEN:-}" || "$COGLINK_EDGE_ENROLL_TOKEN" == "replace-with-a-long-edge-enroll-token" ]]; then
+    write_env_value COGLINK_EDGE_ENROLL_TOKEN "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+fi
 load_env
 
 if [[ ! -f "$ROOT_DIR/config/center.yaml" ]]; then
@@ -71,6 +77,9 @@ if [[ ! -f "$ROOT_DIR/config/center.yaml" ]]; then
         -e "s/__COGLINK_DOMAIN__/${COGLINK_DOMAIN}/g" \
         -e "s/__POSTGRES_PASSWORD__/${POSTGRES_PASSWORD}/g" \
         -e "s/__COGLINK_SESSION_SECRET__/${COGLINK_SESSION_SECRET:-replace-in-secret}/g" \
+        -e "s/__COGLINK_CLIENT_ID__/${COGLINK_CLIENT_ID:-client-site}/g" \
+        -e "s/__COGLINK_CLIENT_SECRET__/${COGLINK_CLIENT_SECRET:-replace-in-secret}/g" \
+        -e "s/__COGLINK_EDGE_ENROLL_TOKEN__/${COGLINK_EDGE_ENROLL_TOKEN:-replace-in-secret}/g" \
         "$ROOT_DIR/config/center.yaml"
     chmod 600 "$ROOT_DIR/config/center.yaml"
 fi

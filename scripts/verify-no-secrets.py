@@ -138,7 +138,8 @@ def main() -> int:
                 content = package.extractfile(member).read()
                 if any(value in content for value in configured if value not in {b"change-me"}):
                     raise SystemExit(f"configured secret found in {archive.name}:{member.name}")
-                for value in suspicious_values(content, structured=True):
+                is_binary = "bin" in Path(member.name).parts
+                for value in suspicious_values(content, structured=not is_binary):
                     if b"change-me" not in value and b"example.invalid" not in value and b"__RUNTIME_" not in value:
                         raise SystemExit(f"credential-shaped content found in {archive.name}:{member.name}")
     return 0

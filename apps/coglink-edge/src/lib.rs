@@ -14,8 +14,9 @@ use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use sm2::{PublicKey, elliptic_curve::common::getrandom::SysRng, pke::EncryptingKey};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -854,12 +855,36 @@ async fn execute_crip_request(
             "crip_call requires a valid op".into(),
         ));
     }
+    if matches!(op, Some("flow" | "threshold")) {
+        return Err(TaskError::InvalidParams(format!(
+            "crip_call op={} is not implemented",
+            op.unwrap_or_default()
+        )));
+    }
     let call_method = params
         .get("method")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("GET")
         .to_ascii_uppercase();
     let call_path = params.get("path").and_then(serde_json::Value::as_str);
+    if action == "crip_scan" {
+        if let Some(include) = params.get("include") {
+            let Some(items) = include.as_array() else {
+                return Err(TaskError::InvalidParams(
+                    "CRIP include must be an array".into(),
+                ));
+            };
+            if items
+                .iter()
+                .any(|item| !matches!(item.as_str(), Some("menu" | "routes" | "apis")))
+            {
+                return Err(TaskError::InvalidParams(
+                    "CRIP include contains an unknown section".into(),
+                ));
+            }
+        }
+    }
+    validate_crip_query(params.get("query"))?;
     let call_risk = if op == Some("call") {
         Some(validate_crip_operation(
             params,
@@ -875,7 +900,27 @@ async fn execute_crip_request(
             .get("items")
             .and_then(serde_json::Value::as_array)
             .ok_or_else(|| TaskError::InvalidParams("crip_call batch requires items".into()))?;
+        if items.is_empty() || items.len() > 20 {
+            return Err(TaskError::InvalidParams(
+                "CRIP batch items must contain 1 to 20 entries".into(),
+            ));
+        }
         for item in items {
+            if item.get("target").is_some() {
+                return Err(TaskError::InvalidParams(
+                    "CRIP batch items cannot set target".into(),
+                ));
+            }
+            if item
+                .get("op")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value != "call" && value != "threshold")
+            {
+                return Err(TaskError::InvalidParams(
+                    "CRIP batch item op must be call or threshold".into(),
+                ));
+            }
+            validate_crip_query(item.get("query").or_else(|| params.get("query")))?;
             let method = item
                 .get("method")
                 .and_then(serde_json::Value::as_str)
@@ -977,6 +1022,38 @@ async fn execute_crip_request(
             "expires_in": login_body.get("expires_in").cloned().unwrap_or(serde_json::Value::Null)
         }));
     }
+    if call_risk == Some("R2") {
+        let expected = confirmation_token(params);
+        let supplied = params
+            .get("confirm_token")
+            .and_then(serde_json::Value::as_str);
+        if supplied.is_none() {
+            return Ok(serde_json::json!({
+                "op": "call",
+                "authenticated": true,
+                "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
+                "target_reason": "explicit",
+                "risk_level": "R2",
+                "plan": {"method": call_method, "path": call_path.unwrap_or("/"), "confirmation_required": true},
+                "confirm_token": expected
+            }));
+        }
+        if params.get("confirmed").and_then(serde_json::Value::as_bool) != Some(true)
+            || supplied != Some(expected.as_str())
+            || used_confirmation_tokens()
+                .lock()
+                .expect("confirmation lock")
+                .contains(expected.as_str())
+        {
+            return Err(TaskError::InvalidParams(
+                "CRIP confirm_token is invalid or already used".into(),
+            ));
+        }
+        used_confirmation_tokens()
+            .lock()
+            .expect("confirmation lock")
+            .insert(expected);
+    }
     if action == "crip_scan" {
         let scan_paths = [
             "/mc/install_app_config",
@@ -1062,6 +1139,33 @@ async fn execute_crip_request(
                 }
             }
         }
+        let login_html = responses
+            .iter()
+            .find(|(path, _)| *path == "/app/main-app/user/login")
+            .map(|(_, body)| body.clone())
+            .unwrap_or_default();
+        for script in extract_script_paths(&login_html) {
+            let response = client
+                .get(format!("{base}{script}"))
+                .bearer_auth(token)
+                .header("User-Agent", &user_agent)
+                .timeout(Duration::from_millis(timeout_ms))
+                .send()
+                .await
+                .map_err(|error| TaskError::Failed(format!("CRIP scan failed: {error}")))?;
+            if response.status().as_u16() == 401 {
+                return Err(TaskError::AuthUnauthorized {
+                    message: "CRIP scan unauthorized".into(),
+                    details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
+                    data: Some(
+                        serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                    ),
+                });
+            }
+            let body = response.text().await.unwrap_or_default();
+            dynamic_javascript.push_str(&body);
+            responses.push(("login-js", body));
+        }
         let html = responses
             .iter()
             .find(|(path, _)| *path == "/app/main-app/")
@@ -1074,6 +1178,7 @@ async fn execute_crip_request(
             .unwrap_or_default();
         javascript.push_str(&dynamic_javascript);
         let (apps, mut routes_detail) = parse_crip_registry(&app_config);
+        let (_, menu_routes) = parse_crip_registry(&app_config);
         if let Ok(registry) = serde_json::from_str::<serde_json::Value>(&app_config) {
             if let Some(register) = registry
                 .get("register")
@@ -1090,7 +1195,34 @@ async fn execute_crip_request(
             .and_then(serde_json::Value::as_array)
             .map(|items| items.iter().any(|item| item.as_str() == Some("menu")))
             .unwrap_or(true);
-        if !include_menu {
+        let include_routes = params
+            .get("include")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().any(|item| item.as_str() == Some("routes")))
+            .unwrap_or(true);
+        let include_apis = params
+            .get("include")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().any(|item| item.as_str() == Some("apis")))
+            .unwrap_or(true);
+        if !include_routes {
+            routes_detail.clear();
+        }
+        if include_menu && !include_routes {
+            routes_detail = menu_routes;
+        } else if !include_menu && include_routes {
+            routes_detail.retain(|route| {
+                route
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|path| {
+                        !menu_routes.iter().any(|menu| {
+                            menu.get("path") == Some(&serde_json::Value::String(path.to_owned()))
+                        })
+                    })
+            });
+        }
+        if !include_menu && !include_routes {
             routes_detail.clear();
         }
         routes_detail.extend(js_routes);
@@ -1102,10 +1234,10 @@ async fn execute_crip_request(
             "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
             "target_reason": "explicit",
             "apps": apps,
-            "routes": routes_detail.len(),
+            "routes": if include_routes { routes_detail.len() } else { 0 },
             "routes_detail": routes_detail,
-            "apis": apis_detail.len(),
-            "apis_detail": apis_detail,
+            "apis": if include_apis { apis_detail.len() } else { 0 },
+            "apis_detail": if include_apis { apis_detail } else { Vec::new() },
             "truncated": false,
             "registry_error": app_config.is_empty(),
             "login_page_error": html.is_empty(),
@@ -1146,7 +1278,11 @@ async fn execute_crip_request(
             if let Some(body) = item.get("body") {
                 request = request.json(body);
             }
-            if let Some(query) = item.get("query").and_then(serde_json::Value::as_object) {
+            if let Some(query) = item
+                .get("query")
+                .or_else(|| params.get("query"))
+                .and_then(serde_json::Value::as_object)
+            {
                 request = request.query(query);
             }
             let response = request
@@ -1375,7 +1511,18 @@ fn validate_crip_path(path: &str) -> Result<(), TaskError> {
 fn crip_risk(method: &str, path: &str) -> &'static str {
     if method == "GET"
         || (method == "POST"
-            && matches!(path, "/cb/log/search" | "/cb/log/list" | "/usm/camera/list"))
+            && matches!(
+                path,
+                "/cb/log/search"
+                    | "/cb/log/list"
+                    | "/usm/camera/list"
+                    | "/usm/v1/camera/list"
+                    | "/usm/camera/check_cameras_exists"
+                    | "/vam/stream/job/allocations/list"
+                    | "/am/algorithm/library/list"
+                    | "/am/algorithm/installed/list"
+                    | "/am/app/installed/list"
+            ))
     {
         return "R0";
     }
@@ -1409,7 +1556,7 @@ fn validate_crip_operation(
             "CRIP batch requires confirmed=true".into(),
         ));
     }
-    if risk != "R0"
+    if method != "GET"
         && params
             .get("target")
             .and_then(serde_json::Value::as_str)
@@ -1419,22 +1566,65 @@ fn validate_crip_operation(
             "CRIP write operation requires target".into(),
         ));
     }
+    if let Some(target) = params.get("target").and_then(serde_json::Value::as_str) {
+        if !matches!(target, "edge" | "client") {
+            return Err(TaskError::InvalidParams(
+                "CRIP target must be edge or client".into(),
+            ));
+        }
+    }
     if risk == "R1" && params.get("confirmed").and_then(serde_json::Value::as_bool) != Some(true) {
         return Err(TaskError::InvalidParams(
             "CRIP R1 operation requires confirmed=true".into(),
         ));
     }
-    if risk == "R2"
-        && params
-            .get("confirm_token")
-            .and_then(serde_json::Value::as_str)
-            .is_none()
-    {
+    if risk != "R2" && params.get("confirm_token").is_some() {
         return Err(TaskError::InvalidParams(
-            "CRIP R2 operation requires confirm_token".into(),
+            "CRIP confirm_token is only valid for R2 operations".into(),
+        ));
+    }
+    if risk == "R2" && batch {
+        return Err(TaskError::InvalidParams(
+            "CRIP batch does not allow R2 operations".into(),
         ));
     }
     Ok(risk)
+}
+
+fn confirmation_token(params: &serde_json::Value) -> String {
+    let mut canonical = params.clone();
+    if let Some(object) = canonical.as_object_mut() {
+        object.remove("confirm_token");
+        object.remove("confirmed");
+    }
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(b"7E#2p9!kLmNqR$sT&vWxYz@2024").expect("valid HMAC key");
+    mac.update(
+        serde_json::to_string(&canonical)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn used_confirmation_tokens() -> &'static Mutex<HashSet<String>> {
+    static USED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    USED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn validate_crip_query(value: Option<&serde_json::Value>) -> Result<(), TaskError> {
+    let Some(object) = value else { return Ok(()) };
+    let Some(object) = object.as_object() else {
+        return Err(TaskError::InvalidParams(
+            "CRIP query must be an object".into(),
+        ));
+    };
+    if object.values().any(|value| !value.is_string()) {
+        return Err(TaskError::InvalidParams(
+            "CRIP query keys and values must be strings".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn execute_http_request(

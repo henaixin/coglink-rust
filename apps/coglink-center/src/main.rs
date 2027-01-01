@@ -31,8 +31,21 @@ type Outgoing = mpsc::UnboundedSender<Message>;
 struct Hub {
     edges: HashMap<String, Outgoing>,
     clients: HashMap<String, Outgoing>,
-    connections: HashMap<String, String>,
-    tasks: HashMap<String, (Outgoing, String)>,
+    connections: HashMap<String, Connection>,
+    tasks: HashMap<String, TaskRoute>,
+}
+
+#[derive(Clone)]
+struct Connection {
+    edge_id: String,
+    client_session_id: String,
+}
+
+#[derive(Clone)]
+struct TaskRoute {
+    edge_id: String,
+    client_session_id: String,
+    client: Outgoing,
 }
 
 #[derive(Clone)]
@@ -91,6 +104,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
     });
     let mut role = None;
     let mut entity_id = String::new();
+    let client_session_id = uuid::Uuid::new_v4().to_string();
     while let Some(Ok(Message::Text(text))) = stream.next().await {
         let value: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
@@ -139,6 +153,8 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                             hub.clients.insert(entity_id.clone(), outgoing.clone());
                         }
                     }
+                    drop(hub);
+                    broadcast_peers(&state).await;
                 } else {
                     break;
                 }
@@ -181,33 +197,44 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                         break;
                     }
                     if valid {
-                        state
-                            .hub
-                            .lock()
-                            .await
-                            .connections
-                            .insert(request.conn_id, request.device_id);
+                        state.hub.lock().await.connections.insert(
+                            request.conn_id,
+                            Connection {
+                                edge_id: request.device_id,
+                                client_session_id: client_session_id.clone(),
+                            },
+                        );
                     }
                 } else if kind == "task" && role == Some(WsRole::Client) {
                     let Ok(task) = serde_json::from_value::<TaskMessage>(value.clone()) else {
                         let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":value.get("request_id"),"error":{"code":"E_INVALID_PARAMS","message":"invalid task frame","retryable":false}}).to_string().into()));
                         continue;
                     };
-                    let (edge_id, edge) = {
-                        let hub = state.hub.lock().await;
-                        let edge_id = hub.connections.get(&task.conn_id).cloned();
-                        let edge = edge_id.as_ref().and_then(|id| hub.edges.get(id).cloned());
-                        (edge_id, edge)
+                    let route = state
+                        .hub
+                        .lock()
+                        .await
+                        .connections
+                        .get(&task.conn_id)
+                        .cloned();
+                    let Some(route) =
+                        route.filter(|route| route.client_session_id == client_session_id)
+                    else {
+                        let _ = outgoing.send(Message::Text(json!({"type":"error","request_id":task.request_id,"error":{"code":"E_SESSION_PEER_GONE","message":"connection is not owned by this client session","retryable":false}}).to_string().into()));
+                        continue;
                     };
-                    if let Some(edge_id) = edge_id
-                        && let Some(edge) = edge
-                    {
-                        state
-                            .hub
-                            .lock()
-                            .await
-                            .tasks
-                            .insert(task.task_id.clone(), (outgoing.clone(), edge_id));
+                    let edge = state.hub.lock().await.edges.get(&route.edge_id).cloned();
+                    if let Some(edge) = edge {
+                        state.hub.lock().await.tasks.insert(
+                            task.task_id.clone(),
+                            TaskRoute {
+                                edge_id: route.edge_id.clone(),
+                                client_session_id: client_session_id.clone(),
+                                client: outgoing.clone(),
+                            },
+                        );
+                        persist_task(&state, &task, &route.edge_id).await;
+                        schedule_timeout(&state, &task).await;
                         let _ =
                             edge.send(Message::Text(serde_json::to_string(&task).unwrap().into()));
                     }
@@ -217,9 +244,11 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     };
                     let edge = {
                         let hub = state.hub.lock().await;
-                        hub.tasks
-                            .get(&control.task_id)
-                            .and_then(|(_, edge_id)| hub.edges.get(edge_id).cloned())
+                        hub.tasks.get(&control.task_id).and_then(|route| {
+                            (route.client_session_id == client_session_id)
+                                .then(|| hub.edges.get(&route.edge_id).cloned())
+                                .flatten()
+                        })
                     };
                     if let Some(edge) = edge {
                         let _ = edge.send(Message::Text(
@@ -230,9 +259,11 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     let Ok(result) = serde_json::from_value::<ResultMessage>(value) else {
                         continue;
                     };
-                    if let Some((client, _)) = state.hub.lock().await.tasks.remove(&result.task_id)
-                    {
-                        let _ = client.send(Message::Text(
+                    let route = state.hub.lock().await.tasks.get(&result.task_id).cloned();
+                    if let Some(route) = route.filter(|route| route.edge_id == entity_id) {
+                        state.hub.lock().await.tasks.remove(&result.task_id);
+                        finish_task(&state, &result).await;
+                        let _ = route.client.send(Message::Text(
                             serde_json::to_string(&result).unwrap().into(),
                         ));
                     }
@@ -250,6 +281,10 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
         }
         None => {}
     }
+    drop(hub);
+    if role == Some(WsRole::Edge) {
+        broadcast_peers(&state).await;
+    }
 }
 
 async fn authenticate(state: &AppState, request: &RegisterMessage) -> bool {
@@ -259,7 +294,9 @@ async fn authenticate(state: &AppState, request: &RegisterMessage) -> bool {
                 && request.entity_id == state.client_id
                 && request.secret.exposed() == state.client_secret
         }
-        WsRole::Edge => valid_device(state, &request.entity_id, request.secret.exposed()).await,
+        WsRole::Edge => {
+            valid_edge_secret(state, &request.entity_id, request.secret.exposed()).await
+        }
     }
 }
 
@@ -272,11 +309,93 @@ async fn valid_device(state: &AppState, device_id: &str, secret: &str) -> bool {
         .bind(device_id).bind(hash).fetch_optional(storage.pool()).await.ok().flatten().unwrap_or(false)
 }
 
+async fn valid_edge_secret(state: &AppState, device_id: &str, secret: &str) -> bool {
+    let Some(storage) = &state.storage else {
+        return false;
+    };
+    sqlx::query_scalar::<_, bool>("SELECT enabled FROM forward.principal WHERE entity_id = $1 AND secret_hash = $2 AND role = 'edge'")
+        .bind(device_id).bind(hash_secret(secret)).fetch_optional(storage.pool()).await.ok().flatten().unwrap_or(false)
+}
+
 fn hash_secret(secret: &str) -> String {
     Sha256::digest(secret.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+async fn broadcast_peers(state: &AppState) {
+    let hub = state.hub.lock().await;
+    let devices = hub
+        .edges
+        .keys()
+        .map(|device_id| json!({"device_id": device_id, "state": "online"}))
+        .collect::<Vec<_>>();
+    let payload = json!({"type":"peers_update","request_id":"center","devices":devices});
+    for client in hub.clients.values() {
+        let _ = client.send(Message::Text(payload.to_string().into()));
+    }
+}
+
+async fn persist_task(state: &AppState, task: &TaskMessage, edge_id: &str) {
+    let Some(storage) = &state.storage else {
+        return;
+    };
+    let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(task.deadline_ms as i64);
+    let _ = sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5) ON CONFLICT (task_id) DO NOTHING")
+        .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(deadline).execute(storage.pool()).await;
+}
+
+async fn finish_task(state: &AppState, result: &ResultMessage) {
+    let Some(storage) = &state.storage else {
+        return;
+    };
+    let status = match result.outcome {
+        coglink_protocol::TaskOutcome::Succeeded => "succeeded",
+        coglink_protocol::TaskOutcome::Cancelled => "cancelled",
+        _ => "failed",
+    };
+    let payload =
+        serde_json::to_value(result).unwrap_or_else(|_| json!({"task_id": result.task_id}));
+    let _ = storage
+        .tasks()
+        .finish(
+            &result.task_id,
+            status,
+            result.data.as_ref(),
+            None,
+            &payload,
+        )
+        .await;
+}
+
+async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
+    let state = state.clone();
+    let task_id = task.task_id.clone();
+    let request_id = task.request_id.clone();
+    let deadline = task.deadline_ms.max(1);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(deadline)).await;
+        let route = state.hub.lock().await.tasks.remove(&task_id);
+        if let Some(route) = route {
+            let result = ResultMessage::new(
+                request_id,
+                task_id,
+                coglink_protocol::TaskOutcome::Failed,
+                None,
+                Some(coglink_protocol::ErrorObject::new(
+                    coglink_protocol::ErrorCode::ETaskUnknown,
+                    "task deadline exceeded",
+                    coglink_protocol::ErrorSource::Center,
+                    "",
+                )),
+            );
+            finish_task(&state, &result).await;
+            let _ = route.client.send(Message::Text(
+                serde_json::to_string(&result).unwrap().into(),
+            ));
+        }
+    });
 }
 
 #[derive(Debug, Deserialize)]

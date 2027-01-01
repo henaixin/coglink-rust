@@ -1252,7 +1252,19 @@ fn parse_pdf_cmap(text: &str, cmap: &mut std::collections::BTreeMap<u16, char>) 
             .skip(1)
             .filter_map(|part| part.split('>').next())
             .collect::<Vec<_>>();
-        if values.len() >= 2
+        if values.len() >= 3
+            && let (Ok(start), Ok(end), Ok(target_start)) = (
+                u16::from_str_radix(values[0], 16),
+                u16::from_str_radix(values[1], 16),
+                u32::from_str_radix(values[2], 16),
+            )
+        {
+            for code in start..=end {
+                if let Some(character) = char::from_u32(target_start + u32::from(code - start)) {
+                    cmap.insert(code, character);
+                }
+            }
+        } else if values.len() >= 2
             && let (Ok(source), Ok(target)) = (
                 u16::from_str_radix(values[0], 16),
                 u32::from_str_radix(values[1], 16),
@@ -1273,15 +1285,26 @@ fn extract_pdf_hex_text(
         rest = &rest[start + 1..];
         let Some(end) = rest.find('>') else { break };
         let token = &rest[..end];
-        let tail_end = rest.len().min(end + 12);
+        let tail_end = rest.len().min(end + 128);
         let tail = &rest.as_bytes()[end + 1..tail_end];
         if tail.windows(2).any(|window| window == b"Tj") && token.len() % 4 == 0 {
             let mut value = String::new();
             for chunk in token.as_bytes().chunks(4) {
-                if let Ok(code) = u16::from_str_radix(std::str::from_utf8(chunk).unwrap_or(""), 16)
-                    && let Some(character) = cmap.get(&code)
-                {
-                    value.push(*character);
+                let text = std::str::from_utf8(chunk).unwrap_or("");
+                let character = u16::from_str_radix(text, 16)
+                    .ok()
+                    .and_then(|code| cmap.get(&code).copied())
+                    .or_else(|| {
+                        chunk
+                            .get(2..)
+                            .and_then(|suffix| {
+                                u16::from_str_radix(std::str::from_utf8(suffix).unwrap_or(""), 16)
+                                    .ok()
+                            })
+                            .and_then(|code| cmap.get(&code).copied())
+                    });
+                if let Some(character) = character {
+                    value.push(character);
                 }
             }
             if !value.is_empty() {

@@ -53,6 +53,9 @@ pub enum TaskEvent {
     FinishedWithData {
         data: serde_json::Value,
     },
+    FinishedWithTimeout {
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,7 @@ pub enum SubmitError {
 pub enum TaskError {
     Cancelled,
     TimedOut,
+    TimedOutWith(u64),
     InvalidParams(String),
     Succeeded(serde_json::Value),
     Failed(String),
@@ -283,6 +287,9 @@ async fn run_item(mut item: WorkItem) {
             outcome: TaskOutcome::Failed,
             message: "task timed out".into(),
         },
+        Ok(Some(Ok(Err(TaskError::TimedOutWith(timeout_ms))))) => {
+            TaskEvent::FinishedWithTimeout { timeout_ms }
+        }
         Ok(Some(Ok(Err(TaskError::Failed(message))))) => TaskEvent::FinishedWithError {
             outcome: TaskOutcome::Failed,
             message,
@@ -363,6 +370,9 @@ pub fn task_result_from_event(
             Some(data),
             None,
         )),
+        TaskEvent::FinishedWithTimeout { timeout_ms } => {
+            Some(result_for_timeout(request_id, task_id.into(), timeout_ms))
+        }
         TaskEvent::Progress { .. } | TaskEvent::Heartbeat { .. } => None,
     }
 }
@@ -385,7 +395,8 @@ pub fn progress_message_from_event(
         )),
         TaskEvent::Finished { .. }
         | TaskEvent::FinishedWithError { .. }
-        | TaskEvent::FinishedWithData { .. } => None,
+        | TaskEvent::FinishedWithData { .. }
+        | TaskEvent::FinishedWithTimeout { .. } => None,
     }
 }
 
@@ -440,6 +451,9 @@ pub fn result_for_task_error(
             .expect("timeout details are an object");
             return ResultMessage::new(request_id, task_id, TaskOutcome::Failed, None, Some(error));
         }
+        TaskError::TimedOutWith(timeout_ms) => {
+            return result_for_timeout(request_id, task_id.into(), timeout_ms);
+        }
         TaskError::InvalidParams(message) => {
             (TaskOutcome::NotExecuted, ErrorCode::EInvalidParams, message)
         }
@@ -462,6 +476,18 @@ pub fn result_for_task_error(
             request_id,
         )),
     )
+}
+
+fn result_for_timeout(request_id: String, task_id: String, timeout_ms: u64) -> ResultMessage {
+    let error = ErrorObject::new(
+        ErrorCode::ETaskFailed,
+        "task timed out",
+        ErrorSource::EdgeAgent,
+        request_id.clone(),
+    )
+    .with_details(serde_json::json!({"timed_out": true, "timeout_ms": timeout_ms}))
+    .expect("timeout details are an object");
+    ResultMessage::new(request_id, task_id, TaskOutcome::Failed, None, Some(error))
 }
 
 #[cfg(test)]

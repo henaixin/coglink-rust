@@ -588,7 +588,7 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json:
         process.stdin(Stdio::null()).output(),
     )
     .await
-    .map_err(|_| TaskError::TimedOut)?
+    .map_err(|_| TaskError::TimedOutWith(timeout_ms))?
     .map_err(|error| TaskError::Failed(format!("exec failed: {error}")))?;
     let (stdout, stdout_truncated) = truncate_output(&output.stdout);
     let (stderr, stderr_truncated) = truncate_output(&output.stderr);
@@ -753,7 +753,7 @@ async fn execute_ssh_command(params: &serde_json::Value) -> Result<serde_json::V
         .stdin(Stdio::null());
     let output = tokio::time::timeout(Duration::from_millis(timeout_ms), ssh_process.output())
         .await
-        .map_err(|_| TaskError::TimedOut)?
+        .map_err(|_| TaskError::TimedOutWith(timeout_ms))?
         .map_err(|error| TaskError::Failed(format!("ssh_exec failed: {error}")))?;
     Ok(serde_json::json!({
         "exit_code": output.status.code(),
@@ -932,7 +932,7 @@ async fn execute_http_request(
     let started = Instant::now();
     let response = request.send().await.map_err(|error| {
         if error.is_timeout() {
-            TaskError::TimedOut
+            TaskError::TimedOutWith(timeout_ms)
         } else {
             TaskError::Failed(format!("{action} failed: {error}"))
         }

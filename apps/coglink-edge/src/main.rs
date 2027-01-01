@@ -11,7 +11,14 @@ fn main() {
     let _identity = ServiceIdentity::new("coglink-edge");
     let controller_runtime = ControllerRuntime::start().expect("start Tokio controller runtime");
     let state_dir = expand_state_dir(&config.edge.agent.state_dir);
-    if let Ok(identity) = DeviceIdentity::load(&state_dir) {
+    let identity = config
+        .edge
+        .tokens
+        .edge_enroll
+        .as_deref()
+        .map(|token| DeviceIdentity::load_with_key(&state_dir, token))
+        .unwrap_or_else(|| DeviceIdentity::load(&state_dir));
+    if let Ok(identity) = identity {
         let policy = ReconnectPolicy::from(&config.edge.center);
         let url = config.edge.center.ws_url.clone();
         let interval = Duration::from_millis(config.edge.runtime.heartbeat_interval_ms);

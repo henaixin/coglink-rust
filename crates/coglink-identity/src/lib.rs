@@ -1,6 +1,7 @@
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -121,7 +122,6 @@ impl DeviceIdentity {
 }
 
 pub struct EnrollmentLock {
-    path: PathBuf,
     _file: File,
 }
 
@@ -132,17 +132,20 @@ impl EnrollmentLock {
         set_directory_permissions(state_dir)?;
         let path = state_dir.join(".enroll.lock");
         let file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&path)?;
+        file.try_lock_exclusive()?;
         set_private_permissions(&path)?;
-        Ok(Self { path, _file: file })
+        Ok(Self { _file: file })
     }
 }
 
 impl Drop for EnrollmentLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self._file.unlock();
     }
 }
 

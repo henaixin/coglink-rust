@@ -1,9 +1,11 @@
 use coglink_config::EdgeCenterConfig;
 use coglink_identity::DeviceIdentity;
-use coglink_protocol::WsRole;
 use coglink_protocol::ws::{
-    PingMessage, PongMessage, RegisterMessage, RegisteredMessage, WsMessageType,
+    ConnectRequestMessage, ConnectResponseMessage, ControlMessage, PingMessage, PongMessage,
+    ProgressMessage, RegisterMessage, RegisteredMessage, ResultMessage, TaskMessage, WsMessageType,
 };
+use coglink_protocol::{ErrorCode, ErrorObject, ErrorSource, TaskOutcome, WsRole};
+use coglink_runner::{TaskError, lane_for_action, result_for_task_error};
 use futures_util::{SinkExt, StreamExt};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -149,6 +151,18 @@ impl EdgeSession {
 
 pub fn edge_capabilities() -> Vec<String> {
     let mut capabilities = coglink_actions::capabilities();
+    capabilities.extend(
+        [
+            "tcp_probe",
+            "http_request",
+            "exec",
+            "ssh_exec",
+            "crip_call",
+            "crip_scan",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
     capabilities.push(format!("agent_version={}", env!("CARGO_PKG_VERSION")));
     capabilities
 }
@@ -247,15 +261,7 @@ impl EdgeTransport {
             let message = timeout(heartbeat_interval, self.reader.next()).await;
             match message {
                 Ok(Some(Ok(Message::Text(text)))) => {
-                    let frame: serde_json::Value = serde_json::from_str(&text)
-                        .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
-                    if frame_type(&frame)? == WsMessageType::Ping {
-                        let ping: PingMessage = serde_json::from_str(&text).map_err(|error| {
-                            EdgeTransportError::Serialization(error.to_string())
-                        })?;
-                        self.send_json(&PongMessage::new(ping.request_id, ping.ts))
-                            .await?;
-                    }
+                    self.handle_protocol_frame(&text).await?;
                 }
                 Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
                     session.mark_disconnected();
@@ -276,6 +282,90 @@ impl EdgeTransport {
             }
         }
     }
+
+    async fn handle_protocol_frame(&mut self, text: &str) -> Result<(), EdgeTransportError> {
+        let frame: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+        match frame_type(&frame)? {
+            WsMessageType::Ping => {
+                let ping: PingMessage = serde_json::from_str(text)
+                    .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+                self.send_json(&PongMessage::new(ping.request_id, ping.ts))
+                    .await
+            }
+            WsMessageType::Task => {
+                let task: TaskMessage = serde_json::from_str(text)
+                    .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+                let progress = ProgressMessage::new(
+                    task.request_id.clone(),
+                    task.task_id.clone(),
+                    "queued",
+                    0,
+                    None,
+                );
+                self.send_json(&progress).await?;
+                let result = if lane_for_action(&task.action).is_some() {
+                    result_for_task_error(
+                        task.request_id,
+                        task.task_id,
+                        TaskError::Failed("action dispatcher is not registered".into()),
+                    )
+                } else {
+                    unsupported_task_result(&task)
+                };
+                self.send_json(&result).await
+            }
+            WsMessageType::Control => {
+                let control: ControlMessage = serde_json::from_str(text)
+                    .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+                let result = ResultMessage::new(
+                    control.request_id.clone(),
+                    control.task_id,
+                    TaskOutcome::Cancelled,
+                    None,
+                    Some(ErrorObject::new(
+                        ErrorCode::ETaskCancelled,
+                        "task cancellation acknowledged",
+                        ErrorSource::EdgeAgent,
+                        control.request_id,
+                    )),
+                );
+                self.send_json(&result).await
+            }
+            WsMessageType::ConnectRequest => {
+                let request: ConnectRequestMessage = serde_json::from_str(text)
+                    .map_err(|error| EdgeTransportError::Serialization(error.to_string()))?;
+                let response = ConnectResponseMessage::new(
+                    request.request_id.clone(),
+                    request.conn_id,
+                    false,
+                    Some(ErrorObject::new(
+                        ErrorCode::EUnavailable,
+                        "connection dispatcher is not registered",
+                        ErrorSource::EdgeAgent,
+                        request.request_id,
+                    )),
+                );
+                self.send_json(&response).await
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn unsupported_task_result(task: &TaskMessage) -> ResultMessage {
+    ResultMessage::new(
+        task.request_id.clone(),
+        task.task_id.clone(),
+        TaskOutcome::NotExecuted,
+        None,
+        Some(ErrorObject::new(
+            ErrorCode::ETaskNotStarted,
+            format!("unsupported action {}", task.action),
+            ErrorSource::EdgeAgent,
+            task.request_id.clone(),
+        )),
+    )
 }
 
 fn frame_type(frame: &serde_json::Value) -> Result<WsMessageType, EdgeTransportError> {

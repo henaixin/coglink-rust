@@ -1,6 +1,7 @@
 use coglink_protocol::ws::ResultMessage;
 use coglink_protocol::{ErrorCode, ErrorObject, ErrorSource, TaskOutcome};
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -196,6 +197,15 @@ async fn worker(receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkItem>>>) {
     loop {
         let item = receiver.lock().await.recv().await;
         let Some(item) = item else { return };
+        if *item.cancel.borrow() {
+            let _ = item
+                .events
+                .send(TaskEvent::Finished {
+                    outcome: TaskOutcome::Cancelled,
+                })
+                .await;
+            continue;
+        }
         run_item(item).await;
     }
 }
@@ -207,21 +217,38 @@ async fn run_item(mut item: WorkItem) {
         cancel: item.cancel.clone(),
         started,
     };
-    let job = (item.job)(context);
+    let job = match catch_unwind(AssertUnwindSafe(|| (item.job)(context))) {
+        Ok(job) => job,
+        Err(_) => {
+            let _ = item
+                .events
+                .send(TaskEvent::Finished {
+                    outcome: TaskOutcome::Failed,
+                })
+                .await;
+            return;
+        }
+    };
     let events = item.events.clone();
     let heartbeat = tokio::spawn(heartbeat_loop(
         events.clone(),
         item.spec.heartbeat_interval,
         started,
     ));
-    let task = tokio::spawn(job);
+    let mut task = tokio::spawn(job);
     let result = tokio::time::timeout(item.spec.deadline, async {
         tokio::select! {
-            result = task => Some(result),
-            _ = item.cancel.changed() => None,
+            result = &mut task => Some(result),
+            _ = item.cancel.changed() => {
+                task.abort();
+                None
+            },
         }
     })
     .await;
+    if result.is_err() {
+        task.abort();
+    }
     heartbeat.abort();
 
     let outcome = match result {
@@ -259,7 +286,24 @@ pub fn task_result_from_event(
     let request_id = request_id.into();
     match event {
         TaskEvent::Finished { outcome } => {
-            Some(ResultMessage::new(request_id, task_id, outcome, None, None))
+            let error = match outcome {
+                TaskOutcome::Failed => Some(ErrorObject::new(
+                    ErrorCode::ETaskFailed,
+                    "task failed",
+                    ErrorSource::EdgeAgent,
+                    request_id.clone(),
+                )),
+                TaskOutcome::Cancelled => Some(ErrorObject::new(
+                    ErrorCode::ETaskCancelled,
+                    "task cancelled",
+                    ErrorSource::EdgeAgent,
+                    request_id.clone(),
+                )),
+                _ => None,
+            };
+            Some(ResultMessage::new(
+                request_id, task_id, outcome, None, error,
+            ))
         }
         TaskEvent::Progress { .. } | TaskEvent::Heartbeat { .. } => None,
     }
@@ -291,6 +335,26 @@ pub fn lane_for_action(action: &str) -> Option<Lane> {
         "exec" | "ssh_exec" | "crip_scan" => Some(Lane::Slow),
         _ => None,
     }
+}
+
+pub fn unsupported_task_result(
+    request_id: impl Into<String>,
+    task_id: impl Into<String>,
+    action: impl Into<String>,
+) -> ResultMessage {
+    let request_id = request_id.into();
+    ResultMessage::new(
+        request_id.clone(),
+        task_id,
+        TaskOutcome::NotExecuted,
+        None,
+        Some(ErrorObject::new(
+            ErrorCode::ETaskNotStarted,
+            format!("unsupported action {}", action.into()),
+            ErrorSource::EdgeAgent,
+            request_id,
+        )),
+    )
 }
 
 pub fn result_for_task_error(
@@ -329,6 +393,15 @@ pub fn result_for_task_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RunningGuard(Arc<AtomicBool>);
+
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
     use tokio::time::sleep;
 
     #[tokio::test]
@@ -444,6 +517,88 @@ mod tests {
                 outcome: TaskOutcome::Succeeded
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_running_and_queued_jobs_and_recovers_factory_panic() {
+        let runner = Runner::new(2, 1, 1, 1);
+        let running = Arc::new(AtomicBool::new(false));
+        let running_job = running.clone();
+        let mut task = runner
+            .submit(
+                TaskSpec::new("running", Lane::Fast, Duration::from_secs(1)),
+                async move {
+                    running_job.store(true, Ordering::SeqCst);
+                    let _guard = RunningGuard(running_job.clone());
+                    sleep(Duration::from_secs(5)).await;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        tokio::task::yield_now().await;
+        task.cancel();
+        assert_eq!(
+            task.recv().await,
+            Some(TaskEvent::Finished {
+                outcome: TaskOutcome::Cancelled
+            })
+        );
+        sleep(Duration::from_millis(10)).await;
+        assert!(!running.load(Ordering::SeqCst));
+        sleep(Duration::from_millis(10)).await;
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let blocker = runner
+            .submit(
+                TaskSpec::new("blocker", Lane::Fast, Duration::from_secs(1)),
+                async move {
+                    let _ = release_rx.await;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let queued_ran = Arc::new(AtomicBool::new(false));
+        let queued_flag = queued_ran.clone();
+        let mut queued = runner
+            .submit(
+                TaskSpec::new("queued", Lane::Fast, Duration::from_secs(1)),
+                async move {
+                    queued_flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        queued.cancel();
+        let _ = release_tx.send(());
+        drop(blocker);
+        assert_eq!(
+            queued.recv().await,
+            Some(TaskEvent::Finished {
+                outcome: TaskOutcome::Cancelled
+            })
+        );
+        assert!(!queued_ran.load(Ordering::SeqCst));
+
+        let mut panic_factory = runner
+            .submit_with_context(
+                TaskSpec::new("factory", Lane::Fast, Duration::from_secs(1)),
+                |_ctx| -> Job { panic!("factory panic") },
+            )
+            .unwrap();
+        assert_eq!(
+            panic_factory.recv().await,
+            Some(TaskEvent::Finished {
+                outcome: TaskOutcome::Failed
+            })
+        );
+        assert!(
+            runner
+                .submit(
+                    TaskSpec::new("after-factory", Lane::Fast, Duration::from_secs(1)),
+                    async { Ok(()) }
+                )
+                .is_ok()
+        );
     }
 
     #[test]

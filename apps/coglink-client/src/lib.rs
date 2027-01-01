@@ -542,6 +542,17 @@ impl ClientRuntime {
                     text.push(' ');
                 }
             }
+            if extension == "pdf"
+                && std::process::Command::new("pdftotext")
+                    .arg("-v")
+                    .output()
+                    .is_err()
+            {
+                return error_result(
+                    ErrorCode::EExtractFailed,
+                    "PDF text extraction requires pdftotext",
+                );
+            }
             text.trim().to_owned()
         } else {
             String::from_utf8_lossy(&bytes).into_owned()

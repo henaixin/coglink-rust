@@ -583,6 +583,11 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json:
         ));
     }
     let started = Instant::now();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.as_std_mut().process_group(0);
+    }
     let mut child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -983,13 +988,20 @@ async fn execute_http_request(
         request = request.body(body.to_owned());
     }
     let started = Instant::now();
-    let response = request.send().await.map_err(|error| {
-        if error.is_timeout() {
-            TaskError::TimedOutWith(timeout_ms)
-        } else {
-            TaskError::Failed(format!("{action} failed: {error}"))
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => {
+            return Err(TaskError::TimedOutWithData {
+                timeout_ms,
+                data: serde_json::json!({
+                    "timed_out": true,
+                    "timeout_ms": timeout_ms,
+                    "duration_ms": started.elapsed().as_millis()
+                }),
+            });
         }
-    })?;
+        Err(error) => return Err(TaskError::Failed(format!("{action} failed: {error}"))),
+    };
     let status = response.status().as_u16();
     let headers = response
         .headers()

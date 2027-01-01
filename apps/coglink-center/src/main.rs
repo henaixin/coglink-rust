@@ -238,8 +238,12 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                             },
                         );
                         schedule_timeout(&state, &task).await;
-                        let _ =
-                            edge.send(Message::Text(serde_json::to_string(&task).unwrap().into()));
+                        if edge
+                            .send(Message::Text(serde_json::to_string(&task).unwrap().into()))
+                            .is_ok()
+                        {
+                            mark_outbox_sent(&state, "task.dispatch", &task.task_id).await;
+                        }
                     }
                 } else if kind == "control" && role == Some(WsRole::Client) {
                     let Ok(control) = serde_json::from_value::<ControlMessage>(value) else {
@@ -266,9 +270,15 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     if let Some(route) = route.filter(|route| route.edge_id == entity_id) {
                         if finish_task(&state, &result).await.is_ok() {
                             state.hub.lock().await.tasks.remove(&result.task_id);
-                            let _ = route.client.send(Message::Text(
-                                serde_json::to_string(&result).unwrap().into(),
-                            ));
+                            if route
+                                .client
+                                .send(Message::Text(
+                                    serde_json::to_string(&result).unwrap().into(),
+                                ))
+                                .is_ok()
+                            {
+                                mark_outbox_sent(&state, "task.result", &result.task_id).await;
+                            }
                         } else {
                             let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task result persistence failed","retryable":true}}).to_string().into()));
                         }
@@ -353,9 +363,12 @@ async fn persist_task(
     };
     let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(task.deadline_ms as i64);
     let mut transaction = storage.pool().begin().await?;
-    sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5) ON CONFLICT (task_id) DO NOTHING")
+    let task_insert = sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5) ON CONFLICT (task_id) DO NOTHING")
         .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(deadline)
         .execute(&mut *transaction).await?;
+    if task_insert.rows_affected() == 0 {
+        return Err(sqlx::Error::Protocol("duplicate task_id".into()));
+    }
     let payload =
         serde_json::to_value(task).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     sqlx::query("INSERT INTO forward.task_event (event_id, task_id, event_type, phase, data_json, payload) VALUES ($1, $2, 'dispatched', 'queued', $3, $3)")
@@ -364,6 +377,20 @@ async fn persist_task(
     sqlx::query("INSERT INTO forward.websocket_outbox (event_type, entity_id, payload) VALUES ('task.dispatch', $1, $2)")
         .bind(&task.task_id).bind(&payload).execute(&mut *transaction).await?;
     transaction.commit().await
+}
+
+async fn mark_outbox_sent(state: &AppState, event_type: &str, task_id: &str) {
+    let Some(storage) = &state.storage else {
+        return;
+    };
+    if let Ok(messages) = storage.outbox().pending(100).await {
+        for message in messages
+            .into_iter()
+            .filter(|message| message.event_type == event_type && message.entity_id == task_id)
+        {
+            let _ = storage.outbox().mark_sent(message.outbox_id).await;
+        }
+    }
 }
 
 async fn finish_task(state: &AppState, result: &ResultMessage) -> Result<(), sqlx::Error> {
@@ -419,11 +446,12 @@ async fn schedule_timeout(state: &AppState, task: &TaskMessage) {
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            state.hub.lock().await.tasks.remove(&task_id);
             if persisted {
+                state.hub.lock().await.tasks.remove(&task_id);
                 let _ = route.client.send(Message::Text(
                     serde_json::to_string(&result).unwrap().into(),
                 ));
+                mark_outbox_sent(&state, "task.result", &task_id).await;
             } else {
                 let _ = route.client.send(Message::Text(json!({"type":"error","request_id":result.request_id,"error":{"code":"E_UNAVAILABLE","message":"task timeout persistence failed","retryable":true}}).to_string().into()));
             }

@@ -17,7 +17,7 @@ use sm2::{PublicKey, elliptic_curve::common::getrandom::SysRng, pke::EncryptingK
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -1023,11 +1023,11 @@ async fn execute_crip_request(
         }));
     }
     if call_risk == Some("R2") {
-        let expected = confirmation_token(params);
         let supplied = params
             .get("confirm_token")
             .and_then(serde_json::Value::as_str);
         if supplied.is_none() {
+            let token = confirmation_token(params);
             return Ok(serde_json::json!({
                 "op": "call",
                 "authenticated": true,
@@ -1035,15 +1035,15 @@ async fn execute_crip_request(
                 "target_reason": "explicit",
                 "risk_level": "R2",
                 "plan": {"method": call_method, "path": call_path.unwrap_or("/"), "confirmation_required": true},
-                "confirm_token": expected
+                "confirm_token": token
             }));
         }
         if params.get("confirmed").and_then(serde_json::Value::as_bool) != Some(true)
-            || supplied != Some(expected.as_str())
+            || supplied.is_none_or(|token| !valid_confirmation_token(params, token))
             || used_confirmation_tokens()
                 .lock()
                 .expect("confirmation lock")
-                .contains(expected.as_str())
+                .contains(supplied.unwrap_or_default())
         {
             return Err(TaskError::InvalidParams(
                 "CRIP confirm_token is invalid or already used".into(),
@@ -1052,7 +1052,7 @@ async fn execute_crip_request(
         used_confirmation_tokens()
             .lock()
             .expect("confirmation lock")
-            .insert(expected);
+            .insert(supplied.unwrap_or_default().to_owned());
     }
     if action == "crip_scan" {
         let scan_paths = [
@@ -1225,7 +1225,9 @@ async fn execute_crip_request(
         if !include_menu && !include_routes {
             routes_detail.clear();
         }
-        routes_detail.extend(js_routes);
+        if include_routes {
+            routes_detail.extend(js_routes);
+        }
         routes_detail
             .sort_by(|left, right| left["path"].to_string().cmp(&right["path"].to_string()));
         routes_detail.dedup_by(|left, right| left.get("path") == right.get("path"));
@@ -1335,6 +1337,22 @@ async fn execute_crip_request(
     if let Some(query) = params.get("query").and_then(serde_json::Value::as_object) {
         request = request.query(query);
     }
+    let r2_before = if call_risk == Some("R2") {
+        let response = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(token)
+            .header("User-Agent", &user_agent)
+            .query(&[("page_size", "200")])
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await
+            .map_err(|error| {
+                TaskError::Failed(format!("CRIP confirmation read failed: {error}"))
+            })?;
+        Some(response.text().await.unwrap_or_default())
+    } else {
+        None
+    };
     let response = request
         .send()
         .await
@@ -1351,7 +1369,30 @@ async fn execute_crip_request(
         })
         .collect::<serde_json::Map<_, _>>();
     let body = response.text().await.unwrap_or_default();
+    let r2_after = if call_risk == Some("R2") {
+        let response = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(token)
+            .header("User-Agent", &user_agent)
+            .query(&[("page_size", "200")])
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await
+            .map_err(|error| {
+                TaskError::Failed(format!("CRIP confirmation readback failed: {error}"))
+            })?;
+        Some(response.text().await.unwrap_or_default())
+    } else {
+        None
+    };
     let mut result = serde_json::json!({"op": if action == "crip_scan" { "scan" } else { op.unwrap_or("call") }, "authenticated": true, "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"), "target_reason": "explicit", "risk_level": call_risk.unwrap_or("R0"), "status": status, "headers": headers, "body": body, "body_truncated": false, "duration_ms": started.elapsed().as_millis()});
+    if let (Some(before), Some(after)) = (r2_before, r2_after) {
+        result["before"] = serde_json::Value::String(before.clone());
+        result["after"] = serde_json::Value::String(after.clone());
+        result["verified"] = serde_json::Value::Bool(before != after);
+        result["confirmation"] =
+            serde_json::json!({"verified": before != after, "token_sha256_prefix": ""});
+    }
     if action == "crip_scan" {
         result["apps"] = public_body
             .get("apps")
@@ -1459,7 +1500,8 @@ fn parse_crip_javascript(source: &str) -> (Vec<serde_json::Value>, Vec<serde_jso
         }
         let index = source
             .find(&format!("url: \"{url}\""))
-            .or_else(|| source.find(&format!("\"url\":\"{url}\"")));
+            .or_else(|| source.find(&format!("\"url\":\"{url}\"")))
+            .or_else(|| source.find(&format!("url:\"{url}\"")));
         let Some(index) = index else { continue };
         let start = index.saturating_sub(400);
         let nearby = &source[start..(index + url.len() + 200).min(source.len())];
@@ -1597,14 +1639,60 @@ fn confirmation_token(params: &serde_json::Value) -> String {
         object.remove("confirm_token");
         object.remove("confirmed");
     }
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(b"7E#2p9!kLmNqR$sT&vWxYz@2024").expect("valid HMAC key");
-    mac.update(
-        serde_json::to_string(&canonical)
-            .unwrap_or_default()
-            .as_bytes(),
+    let issued_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let nonce = Uuid::new_v4().simple().to_string();
+    let material = format!(
+        "{}|{issued_at}|{nonce}",
+        serde_json::to_string(&canonical).unwrap_or_default()
     );
-    hex::encode(mac.finalize().into_bytes())
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(confirmation_secret().as_bytes()).expect("valid HMAC key");
+    mac.update(material.as_bytes());
+    format!(
+        "{issued_at}:{nonce}:{}",
+        hex::encode(mac.finalize().into_bytes())
+    )
+}
+
+fn confirmation_secret() -> &'static String {
+    static SECRET: OnceLock<String> = OnceLock::new();
+    SECRET.get_or_init(|| Uuid::new_v4().to_string())
+}
+
+fn valid_confirmation_token(params: &serde_json::Value, token: &str) -> bool {
+    let mut parts = token.splitn(3, ':');
+    let Some(timestamp) = parts.next().and_then(|value| value.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(nonce) = parts.next().filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let Some(signature) = parts.next() else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if timestamp > now || now.saturating_sub(timestamp) > 600 {
+        return false;
+    }
+    let mut canonical = params.clone();
+    if let Some(object) = canonical.as_object_mut() {
+        object.remove("confirm_token");
+        object.remove("confirmed");
+    }
+    let material = format!(
+        "{}|{timestamp}|{nonce}",
+        serde_json::to_string(&canonical).unwrap_or_default()
+    );
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(confirmation_secret().as_bytes()).expect("valid HMAC key");
+    mac.update(material.as_bytes());
+    hex::encode(mac.finalize().into_bytes()) == signature
 }
 
 fn used_confirmation_tokens() -> &'static Mutex<HashSet<String>> {

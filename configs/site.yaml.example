@@ -32,6 +32,8 @@ client:
     keyword_weight: 0.6
     vector_weight: 0.4
     query_embedding_timeout_ms: 5000
+    embedding_model: coglink-embedding
+    embedding_dim: 1536
 
 edge:
   agent:

@@ -272,6 +272,14 @@ pub struct KnowledgeRepository<'a> {
 }
 
 impl KnowledgeRepository<'_> {
+    pub async fn snapshot(&self) -> Result<Vec<KnowledgeChunk>, sqlx::Error> {
+        sqlx::query_as::<_, KnowledgeChunk>(
+            "SELECT * FROM knowledge.chunks ORDER BY revision, center_id",
+        )
+        .fetch_all(self.pool)
+        .await
+    }
+
     pub async fn upsert_chunk(&self, chunk: &KnowledgeChunk) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("LOCK TABLE knowledge.change_log IN SHARE ROW EXCLUSIVE MODE")

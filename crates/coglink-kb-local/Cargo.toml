@@ -6,3 +6,14 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+base64.workspace = true
+coglink-kb-tokenizer = { path = "../coglink-kb-tokenizer" }
+coglink-storage-sqlite = { path = "../coglink-storage-sqlite" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+coglink-protocol = { path = "../coglink-protocol" }

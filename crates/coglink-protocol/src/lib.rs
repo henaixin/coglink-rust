@@ -1,10 +1,12 @@
 //! Wire contracts shared by Center, Client, and Edge.
 
 pub mod errors;
+pub mod query_embedding;
 pub mod tools;
 pub mod ws;
 
 pub use errors::{ErrorCode, ErrorObject, ErrorSource, retryable_table};
+pub use query_embedding::{QueryEmbeddingRequest, QueryEmbeddingResponse};
 pub use tools::{ALL_TOOLS, TOOL_GROUPS, ToolGroup, ToolName};
 pub use ws::{TaskOutcome, WsMessage, WsMessageType, WsRole};
 

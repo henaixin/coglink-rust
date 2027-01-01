@@ -1,5 +1,6 @@
 //! MCP stdio server and client-side session runtime.
 
+use base64::Engine;
 use coglink_config::{CenterConfig, ClientConfig, ConfigDocument};
 use coglink_kb_local::{KnowledgeSyncClient, LocalKnowledgeIndex, SearchFilter};
 use coglink_kb_tokenizer::tokenize;
@@ -55,6 +56,8 @@ pub struct ClientRuntime {
     sessions: BTreeMap<String, Session>,
     embedding: coglink_kb_local::RemoteQueryEmbeddingClient,
     active_conn_id: Option<String>,
+    pending_paths: std::collections::BTreeSet<String>,
+    reindexed_once: bool,
 }
 
 struct Session {
@@ -104,6 +107,8 @@ impl ClientRuntime {
             sessions: BTreeMap::new(),
             embedding,
             active_conn_id: None,
+            pending_paths: std::collections::BTreeSet::new(),
+            reindexed_once: false,
         })
     }
 
@@ -248,6 +253,15 @@ impl ClientRuntime {
 
     fn kb_reindex(&mut self) -> Value {
         let root = knowledge_root(&self.config);
+        let before = self
+            .index
+            .store()
+            .documents_by_origin("local")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|document| (document.center_id.clone(), document))
+            .collect::<BTreeMap<_, _>>();
+        let mut current = std::collections::BTreeSet::new();
         let mut indexed = 0;
         for path in markdown_files(&root) {
             if let Ok(content) = std::fs::read_to_string(&path) {
@@ -280,15 +294,39 @@ impl ClientRuntime {
                     origin: "local".into(),
                     embedding: None,
                 };
+                current.insert(relative.clone());
+                if self.reindexed_once
+                    && before
+                        .get(&relative)
+                        .is_none_or(|old| old.content != content)
+                {
+                    self.pending_paths.insert(relative.clone());
+                }
                 if self.index.store_mut().upsert(&document).is_ok() {
                     indexed += 1;
                 }
             }
         }
+        for path in before
+            .keys()
+            .filter(|path| !current.contains(*path))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let _ = self.index.store_mut().remove_document(&path);
+            self.pending_paths.remove(&path);
+        }
+        self.reindexed_once = true;
         let mut status = self.kb_status();
         status["reindexed_files"] = json!(indexed);
         status["markdown_files"] = json!(indexed);
         status["index_schema"] = json!("knowledge-v2");
+        status["status"] = json!("ready");
+        status["version"] = status
+            .get("mirror")
+            .and_then(|mirror| mirror.get("version"))
+            .cloned()
+            .unwrap_or(Value::Null);
         status
     }
 
@@ -336,6 +374,14 @@ impl ClientRuntime {
         for path in stored_by_path.keys() {
             if !seen.contains(path) {
                 state.deleted.push(path.clone());
+            }
+        }
+        for path in &self.pending_paths {
+            if !state.added.contains(path)
+                && !state.modified.contains(path)
+                && !state.deleted.contains(path)
+            {
+                state.modified.push(path.clone());
             }
         }
         state
@@ -443,9 +489,6 @@ impl ClientRuntime {
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or("");
-        if ["pdf", "docx", "pptx"].contains(&extension) {
-            return error_result(ErrorCode::EExtractFailed, "document extraction failed");
-        }
         if source.contains("..") || std::path::Path::new(source).is_absolute() {
             return error_result(
                 ErrorCode::EInvalidPath,
@@ -453,8 +496,50 @@ impl ClientRuntime {
             );
         }
         let path = knowledge_root(&self.config).join(source);
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Ok(bytes) = std::fs::read(&path) else {
             return error_result(ErrorCode::ENotFound, "source not found");
+        };
+        if bytes.len() > 20 * 1024 * 1024 {
+            return error_result(ErrorCode::EPayloadTooLarge, "source exceeds 20 MiB");
+        }
+        let content = if extension == "pdf" {
+            let text = String::from_utf8_lossy(&bytes);
+            let mut extracted = Vec::new();
+            let mut rest = text.as_ref();
+            while let Some(start) = rest.find('(') {
+                rest = &rest[start + 1..];
+                if let Some(end) = rest.find(')') {
+                    extracted.push(&rest[..end]);
+                    rest = &rest[end + 1..];
+                } else {
+                    break;
+                }
+            }
+            extracted.join(" ")
+        } else if extension == "docx" || extension == "pptx" {
+            let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())) else {
+                return error_result(ErrorCode::EExtractFailed, "document extraction failed");
+            };
+            let mut text = String::new();
+            for index in 0..archive.len() {
+                let Ok(mut file) = archive.by_index(index) else {
+                    continue;
+                };
+                let name = file.name().to_owned();
+                if (extension == "docx" && name == "word/document.xml")
+                    || (extension == "pptx"
+                        && name.starts_with("ppt/slides/slide")
+                        && name.ends_with(".xml"))
+                {
+                    let mut xml = String::new();
+                    let _ = std::io::Read::read_to_string(&mut file, &mut xml);
+                    text.push_str(&strip_html(&xml));
+                    text.push(' ');
+                }
+            }
+            text.trim().to_owned()
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
         };
         let truncated = content.len() > 64 * 1024;
         json!({"text": if extension == "html" || extension == "htm" { strip_html(&content.chars().take(64 * 1024).collect::<String>()) } else { content.chars().take(64 * 1024).collect::<String>() }, "source_type": extension, "bytes": content.len(), "truncated": truncated})
@@ -836,7 +921,7 @@ impl ClientRuntime {
             && let Some(session) = self.sessions.get_mut(&active)
         {
             while let Ok(Some(Ok(Message::Text(text)))) =
-                tokio::time::timeout(Duration::from_millis(25), session.socket.next()).await
+                tokio::time::timeout(Duration::from_millis(250), session.socket.next()).await
             {
                 let value: Value = serde_json::from_str(&text).unwrap_or_default();
                 if let Some(values) = value.get("devices").and_then(Value::as_array) {
@@ -939,7 +1024,6 @@ impl ClientRuntime {
                 };
                 let value: Value = serde_json::from_str(&text).unwrap_or_default();
                 if value.get("type").and_then(Value::as_str) == Some("error") {
-                    session.state = "lost".into();
                     return value.get("error").cloned().unwrap_or_else(|| {
                         error_result(ErrorCode::EInternal, "remote error frame")
                     });
@@ -962,7 +1046,7 @@ impl ClientRuntime {
                             error_result(ErrorCode::ETaskFailed, "remote task failed")
                         });
                     }
-                    return value.get("data").cloned().unwrap_or(value);
+                    return json!({"task_id": task_id, "outcome": "succeeded", "data": value.get("data").cloned().unwrap_or(Value::Null)});
                 }
             }
             session.state = "lost".into();
@@ -1224,13 +1308,27 @@ fn validate_changes(changes: &Value, root: &std::path::Path) -> Result<(), Value
                 "path does not exist",
             ));
         }
-        if let Some(md5) = object.get("md5").and_then(Value::as_str)
-            && md5.len() != 32
-        {
-            return Err(error_result(
-                ErrorCode::EKbHashMismatch,
-                "md5 does not match content",
-            ));
+        if let Some(md5) = object.get("md5").and_then(Value::as_str) {
+            let content = if let Some(content) = object.get("content").and_then(Value::as_str) {
+                content.as_bytes().to_vec()
+            } else if let Some(content) = object.get("content_base64").and_then(Value::as_str) {
+                match base64::engine::general_purpose::STANDARD.decode(content) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Err(invalid_params("content_base64 is invalid")),
+                }
+            } else {
+                Vec::new()
+            };
+            use md5::{Digest, Md5};
+            let mut hasher = Md5::new();
+            hasher.update(content);
+            let expected = format!("{:x}", hasher.finalize());
+            if !md5.eq_ignore_ascii_case(&expected) {
+                return Err(error_result(
+                    ErrorCode::EKbHashMismatch,
+                    "md5 does not match content",
+                ));
+            }
         }
     }
     Ok(())

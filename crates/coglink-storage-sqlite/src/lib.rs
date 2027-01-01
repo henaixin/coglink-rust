@@ -249,6 +249,22 @@ impl SqliteKnowledgeStore {
         transaction.execute("DELETE FROM knowledge_documents WHERE origin = 'local'", [])?;
         transaction.commit()
     }
+    pub fn remove_document(&mut self, center_id: &str) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM knowledge_fts WHERE center_id = ?1",
+            params![center_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM knowledge_vec WHERE center_id = ?1",
+            params![center_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM knowledge_documents WHERE center_id = ?1",
+            params![center_id],
+        )?;
+        transaction.commit()
+    }
     pub fn embedding_dimension(&self) -> rusqlite::Result<Option<usize>> {
         self.connection
             .query_row(

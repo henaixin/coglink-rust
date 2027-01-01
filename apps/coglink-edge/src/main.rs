@@ -27,7 +27,13 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("start Edge WebSocket runtime");
-            let mut session = EdgeSession::new(identity, policy);
+            let mut session = EdgeSession::new_with_runtime(
+                identity,
+                policy,
+                config.edge.runtime.fast_lane,
+                config.edge.runtime.slow_lane,
+                config.edge.runtime.queue_size,
+            );
             let _ = runtime.block_on(session.run_forever(&url, interval));
         });
     }

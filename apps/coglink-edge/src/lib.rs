@@ -50,6 +50,14 @@ pub struct EdgeSession {
     next_delay: Duration,
     register_started: Option<Instant>,
     last_heartbeat: Option<Instant>,
+    runner_config: RunnerConfig,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RunnerConfig {
+    fast_lane: usize,
+    slow_lane: usize,
+    queue_size: usize,
 }
 
 impl EdgeSession {
@@ -62,7 +70,28 @@ impl EdgeSession {
             next_delay,
             register_started: None,
             last_heartbeat: None,
+            runner_config: RunnerConfig {
+                fast_lane: 8,
+                slow_lane: 2,
+                queue_size: 32,
+            },
         }
+    }
+
+    pub fn new_with_runtime(
+        identity: DeviceIdentity,
+        policy: ReconnectPolicy,
+        fast_lane: u32,
+        slow_lane: u32,
+        queue_size: u32,
+    ) -> Self {
+        let mut session = Self::new(identity, policy);
+        session.runner_config = RunnerConfig {
+            fast_lane: fast_lane.max(1) as usize,
+            slow_lane: slow_lane.max(1) as usize,
+            queue_size: queue_size.max(1) as usize,
+        };
+        session
     }
 
     pub fn state(&self) -> ConnectionState {
@@ -204,7 +233,12 @@ impl EdgeTransport {
         let mut transport = Self {
             writer,
             reader,
-            runner: Runner::new(8, 32, 8, 2),
+            runner: Runner::new(
+                session.runner_config.queue_size,
+                session.runner_config.queue_size,
+                session.runner_config.fast_lane,
+                session.runner_config.slow_lane,
+            ),
             task_events_tx,
             task_events_rx,
             task_cancellations: HashMap::new(),
@@ -269,8 +303,17 @@ impl EdgeTransport {
         session: &mut EdgeSession,
         heartbeat_interval: Duration,
     ) -> Result<(), EdgeTransportError> {
-        let mut heartbeat = tokio::time::interval(heartbeat_interval.max(Duration::from_millis(1)));
-        heartbeat.tick().await;
+        let (heartbeat_tx, mut heartbeat_rx) = mpsc::unbounded_channel();
+        if !heartbeat_interval.is_zero() {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(heartbeat_interval).await;
+                    if heartbeat_tx.send(()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
         loop {
             tokio::select! {
                 message = self.reader.next() => match message {
@@ -290,7 +333,7 @@ impl EdgeTransport {
                         self.send_task_event(event).await?;
                     }
                 },
-                _ = heartbeat.tick() => {
+                _ = heartbeat_rx.recv() => {
                     self.writer.send(Message::Ping(Vec::new().into())).await
                         .map_err(|error| EdgeTransportError::Connect(error.to_string()))?;
                     session.record_heartbeat(Instant::now());

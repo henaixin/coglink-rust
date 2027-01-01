@@ -352,8 +352,18 @@ async fn persist_task(
         return Err(sqlx::Error::PoolClosed);
     };
     let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(task.deadline_ms as i64);
+    let mut transaction = storage.pool().begin().await?;
     sqlx::query("INSERT INTO forward.task (task_id, principal_id, action, input, status, deadline_at) VALUES ($1, $2, $3, $4, 'dispatched', $5) ON CONFLICT (task_id) DO NOTHING")
-        .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(deadline).execute(storage.pool()).await.map(|_| ())
+        .bind(&task.task_id).bind(edge_id).bind(&task.action).bind(&task.params).bind(deadline)
+        .execute(&mut *transaction).await?;
+    let payload =
+        serde_json::to_value(task).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    sqlx::query("INSERT INTO forward.task_event (event_id, task_id, event_type, phase, data_json, payload) VALUES ($1, $2, 'dispatched', 'queued', $3, $3)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(&task.task_id).bind(&payload)
+        .execute(&mut *transaction).await?;
+    sqlx::query("INSERT INTO forward.websocket_outbox (event_type, entity_id, payload) VALUES ('task.dispatch', $1, $2)")
+        .bind(&task.task_id).bind(&payload).execute(&mut *transaction).await?;
+    transaction.commit().await
 }
 
 async fn finish_task(state: &AppState, result: &ResultMessage) -> Result<(), sqlx::Error> {

@@ -1139,6 +1139,15 @@ fn render_kb_node_detail_page(value: &serde_json::Value) -> String {
     )
 }
 
+fn render_kb_node_page_response(
+    result: Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>,
+) -> Response {
+    match result {
+        Ok(value) => Html(render_kb_node_detail_page(&value)).into_response(),
+        Err((status, Json(value))) => (status, Json(value)).into_response(),
+    }
+}
+
 async fn admin_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1165,7 +1174,7 @@ async fn admin_page(
             .body(Body::from(json!({"error":{"code":"E_AUTH_FORBIDDEN","message":"insufficient admin role","source":"center","retryable":false}}).to_string()))
             .expect("valid forbidden response");
     }
-    let value = match path.as_str() {
+    let page_result = match path.as_str() {
         "tasks" => admin_tasks(
             State(state.clone()),
             headers.clone(),
@@ -1230,11 +1239,11 @@ async fn admin_page(
         .await
         .map(|Json(value)| value),
         _ => Ok(json!({})),
-    }
-    .unwrap_or_else(|(_, Json(value))| json!({"error": value}));
+    };
     if path.starts_with("kb/nodes/") {
-        return Html(render_kb_node_detail_page(&value)).into_response();
+        return render_kb_node_page_response(page_result);
     }
+    let value = page_result.unwrap_or_else(|(_, Json(value))| json!({"error": value}));
     Html(render_admin_page(&path, value)).into_response()
 }
 
@@ -4606,6 +4615,16 @@ mod tests {
         assert!(html.contains("guide.md"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn kb_node_detail_page_preserves_not_found_status() {
+        let response = render_kb_node_page_response(Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "knowledge node not found",
+        )));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

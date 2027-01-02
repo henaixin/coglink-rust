@@ -175,6 +175,10 @@ struct AdminKbWriteRequest {
     comment: Option<String>,
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 fn default_enroll_uses() -> i32 {
@@ -930,7 +934,9 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
         }
         _ => String::new(),
     };
-    let rows = if let Some(task) = value.get("task") {
+    let rows = if path.starts_with("tasks/") || path.starts_with("clients/") {
+        vec![value.clone()]
+    } else if let Some(task) = value.get("task") {
         vec![task.clone()]
     } else if let Some(array) = value.as_array() {
         array.clone()
@@ -1020,7 +1026,7 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
         _ => "",
     };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url,method='POST',body='{{}}'){{const r=await fetch(url,{{method,headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('form[data-cancel]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/tasks/'+f.dataset.cancel+'/cancel')}});document.querySelectorAll('form[data-close]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/connections/'+f.dataset.close+'/close')}});const detail=document.querySelector('form[data-detail-action]');if(detail)detail.onsubmit=e=>{{e.preventDefault();action(endpoint+'/cancel')}};const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);await action('/api/v1/admin/clients','POST',JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}}))}};const deleteForm=document.querySelector('#delete-client');if(deleteForm)deleteForm.onsubmit=e=>{{e.preventDefault();action(endpoint,'DELETE')}};const editForm=document.querySelector('#edit-client');if(editForm)editForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(editForm);action(endpoint,'PUT',JSON.stringify({{name:f.get('name')}}))}};const draft=document.querySelector('#kb-draft');if(draft)draft.onsubmit=e=>{{e.preventDefault();const f=new FormData(draft);action('/api/v1/admin/kb/draft/files','POST',JSON.stringify({{path:f.get('path'),content:f.get('content'),expected_revision:1}}))}};const submit=document.querySelector('#kb-submit');if(submit)submit.onsubmit=e=>{{e.preventDefault();const f=new FormData(submit);action('/api/v1/admin/kb/submissions','POST',JSON.stringify({{path:f.get('path'),status:'pending'}}))}};const tokenForm=document.querySelector('#create-token');if(tokenForm)tokenForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(tokenForm);action('/api/v1/admin/tokens','POST',JSON.stringify({{name:f.get('name'),role:f.get('role')}}))}};const deviceFilter=document.querySelector('#device-filter');if(deviceFilter)deviceFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(deviceFilter);location.href='/admin/devices?state='+encodeURIComponent(f.get('state'))}};const auditFilter=document.querySelector('#audit-filter');if(auditFilter)auditFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(auditFilter);location.href='/admin/audit?action='+encodeURIComponent(f.get('action'))+'&result='+encodeURIComponent(f.get('result'))}};const purge=document.querySelector('#device-purge');if(purge)purge.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/edge/devices/purge','POST',JSON.stringify({{older_than_days:90,reason:'admin request',dry_run:true}}))}};</script></main></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url,method='POST',body='{{}}'){{const r=await fetch(url,{{method,headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('form[data-cancel]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/tasks/'+f.dataset.cancel+'/cancel')}});document.querySelectorAll('form[data-close]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/connections/'+f.dataset.close+'/close')}});const detail=document.querySelector('form[data-detail-action]');if(detail)detail.onsubmit=e=>{{e.preventDefault();action(endpoint+'/cancel')}};const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);await action('/api/v1/admin/clients','POST',JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}}))}};const deleteForm=document.querySelector('#delete-client');if(deleteForm)deleteForm.onsubmit=e=>{{e.preventDefault();action(endpoint,'DELETE')}};const editForm=document.querySelector('#edit-client');if(editForm)editForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(editForm);action(endpoint,'PUT',JSON.stringify({{name:f.get('name')}}))}};const draft=document.querySelector('#kb-draft');if(draft)draft.onsubmit=e=>{{e.preventDefault();const f=new FormData(draft);action('/api/v1/admin/kb/draft/files','POST',JSON.stringify({{path:f.get('path'),content:f.get('content'),expected_revision:1}}))}};const submit=document.querySelector('#kb-submit');if(submit)submit.onsubmit=e=>{{e.preventDefault();const f=new FormData(submit);action('/api/v1/admin/kb/submissions','POST',JSON.stringify({{path:f.get('path'),status:'pending'}}))}};const release=document.querySelector('#kb-release');if(release)release.onsubmit=e=>{{e.preventDefault();const f=new FormData(release);action('/api/v1/admin/kb/releases','POST',JSON.stringify({{version:f.get('version'),summary:'发布草稿'}}))}};const tokenForm=document.querySelector('#create-token');if(tokenForm)tokenForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(tokenForm);action('/api/v1/admin/tokens','POST',JSON.stringify({{name:f.get('name'),role:f.get('role')}}))}};const deviceFilter=document.querySelector('#device-filter');if(deviceFilter)deviceFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(deviceFilter);location.href='/admin/devices?state='+encodeURIComponent(f.get('state'))}};const auditFilter=document.querySelector('#audit-filter');if(auditFilter)auditFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(auditFilter);location.href='/admin/audit?action='+encodeURIComponent(f.get('action'))+'&result='+encodeURIComponent(f.get('result'))}};const purge=document.querySelector('#device-purge');if(purge)purge.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/edge/devices/purge','POST',JSON.stringify({{older_than_days:90,reason:'admin request',dry_run:true}}))}};</script></main></body></html>",
         html_escape(path),
         endpoint
     )
@@ -1030,6 +1036,7 @@ async fn admin_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(path): Path<String>,
+    Query(page_query): Query<HashMap<String, String>>,
 ) -> Response {
     if admin_auth(&state, &headers).await.is_err() {
         return Response::builder()
@@ -1087,7 +1094,7 @@ async fn admin_page(
             } else {
                 value.trim_start_matches("kb/").to_owned()
             }),
-            Query(HashMap::new()),
+            Query(page_query.clone()),
         )
         .await
         .map(|Json(value)| value),
@@ -1704,7 +1711,7 @@ async fn admin_kb(
     match path.as_str() {
         "draft" => {
             let revision: i64 =
-                sqlx::query_scalar("SELECT COALESCE(MAX(revision), 0) FROM knowledge.change_log")
+                sqlx::query_scalar("SELECT COALESCE(MAX((metadata->>'revision')::bigint), 0) FROM knowledge.node WHERE enabled = true")
                     .fetch_one(storage.pool())
                     .await
                     .unwrap_or_default();
@@ -1770,6 +1777,22 @@ async fn admin_kb(
                 json!({"nodes": rows.into_iter().map(|row| json!({"node_id": row.get::<String, _>("node_id"), "kind": row.get::<String, _>("kind"), "name": row.get::<Option<String>, _>("name"), "title": row.get::<Option<String>, _>("title"), "enabled": row.get::<bool, _>("enabled"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")})).collect::<Vec<_>>() }),
             ))
         }
+        value if value.starts_with("submissions/") => {
+            let submission_id = value.trim_start_matches("submissions/");
+            let row = sqlx::query("SELECT submission_id, node_id, summary, status, payload, created_at, updated_at, reviewed_at, review_comment, staged_at FROM knowledge.submission WHERE submission_id = $1")
+                .bind(submission_id).fetch_optional(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge submission lookup failed"))?;
+            let Some(row) = row else {
+                return Err(admin_error(
+                    StatusCode::NOT_FOUND,
+                    "E_NOT_FOUND",
+                    "submission not found",
+                ));
+            };
+            Ok(Json(
+                json!({"submission_id": row.get::<String, _>("submission_id"), "node_id": row.get::<Option<String>, _>("node_id"), "summary": row.get::<Option<String>, _>("summary"), "status": row.get::<String, _>("status"), "payload": redact_sensitive_value(row.get::<serde_json::Value, _>("payload")), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"), "reviewed_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("reviewed_at"), "review_comment": row.get::<Option<String>, _>("review_comment"), "staged_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("staged_at")}),
+            ))
+        }
+        "release-confirm" => Ok(Json(json!({"releases": []}))),
         "search" => {
             let search = query.get("q").cloned().unwrap_or_default();
             if search.trim().is_empty() {
@@ -1857,10 +1880,36 @@ async fn admin_kb_write(
                 )
             })?;
         let content = request.content.clone().unwrap_or_default();
-        let node_id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO knowledge.node (node_id, kind, name, title, content, metadata) VALUES ($1, 'document', $2, $2, $3, $4) ON CONFLICT (node_id) DO UPDATE SET content = EXCLUDED.content, updated_at = now()")
-            .bind(&node_id).bind(&file_path).bind(&content).bind(json!({"expected_revision": request.expected_revision})).execute(storage.pool()).await
-            .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge draft write failed"))?;
+        let current = sqlx::query("SELECT node_id, metadata->>'revision' AS revision FROM knowledge.node WHERE name = $1 AND enabled = true ORDER BY updated_at DESC LIMIT 1")
+            .bind(&file_path).fetch_optional(storage.pool()).await
+            .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge draft lookup failed"))?;
+        let current_revision = current
+            .as_ref()
+            .and_then(|row| row.get::<Option<String>, _>("revision"))
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        if let Some(expected_revision) = request.expected_revision
+            && current.is_some()
+            && expected_revision != current_revision
+        {
+            return Err(admin_error(
+                StatusCode::CONFLICT,
+                "E_KB_REVISION_CONFLICT",
+                "draft revision is stale",
+            ));
+        }
+        let revision = current_revision.max(request.expected_revision.unwrap_or(1)) + 1;
+        let metadata = json!({"revision": revision});
+        if let Some(current) = current {
+            sqlx::query("UPDATE knowledge.node SET content = $1, metadata = $2, updated_at = now() WHERE node_id = $3")
+                .bind(&content).bind(metadata).bind(current.get::<String, _>("node_id")).execute(storage.pool()).await
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge draft write failed"))?;
+        } else {
+            let node_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO knowledge.node (node_id, kind, name, title, content, metadata) VALUES ($1, 'document', $2, $2, $3, $4)")
+                .bind(&node_id).bind(&file_path).bind(&content).bind(metadata).execute(storage.pool()).await
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge draft write failed"))?;
+        }
         write_audit(
             &storage,
             Some(&auth.user_id),
@@ -1871,7 +1920,7 @@ async fn admin_kb_write(
         )
         .await;
         return Ok(Json(
-            json!({"path": file_path, "content": content, "revision": request.expected_revision.unwrap_or(1) + 1}),
+            json!({"path": file_path, "content": content, "revision": revision}),
         ));
     }
     if path == "submissions" {
@@ -1897,15 +1946,58 @@ async fn admin_kb_write(
             .version
             .clone()
             .unwrap_or_else(|| format!("v{}", chrono::Utc::now().timestamp()));
+        let duplicate: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge.release WHERE version = $1)")
+                .bind(&version)
+                .fetch_one(storage.pool())
+                .await
+                .unwrap_or(false);
+        if duplicate {
+            return Err(admin_error(
+                StatusCode::CONFLICT,
+                "E_CONFLICT",
+                "release version already exists",
+            ));
+        }
         let release_id = uuid::Uuid::new_v4().to_string();
         let revision: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(revision), 0) FROM knowledge.change_log")
+            sqlx::query_scalar("SELECT COALESCE(MAX((metadata->>'revision')::bigint), 0) FROM knowledge.node WHERE enabled = true")
                 .fetch_one(storage.pool())
                 .await
                 .unwrap_or_default();
         sqlx::query("INSERT INTO knowledge.release (release_id, version, summary, created_by, revision, metadata) VALUES ($1, $2, $3, $4, $5, $6)")
-            .bind(&release_id).bind(&version).bind(request.comment.as_deref()).bind(&auth.user_id).bind(revision).bind(json!({})).execute(storage.pool()).await
+            .bind(&release_id).bind(&version).bind(request.summary.as_deref().or(request.comment.as_deref())).bind(&auth.user_id).bind(revision).bind(json!({})).execute(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release creation failed"))?;
+        let files = sqlx::query(
+            "SELECT name, content FROM knowledge.node WHERE enabled = true AND name IS NOT NULL",
+        )
+        .fetch_all(storage.pool())
+        .await
+        .map_err(|_| {
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "E_STORAGE",
+                "knowledge release snapshot failed",
+            )
+        })?;
+        for file in files {
+            let path_name = file.get::<String, _>("name");
+            let bytes = file
+                .get::<Option<String>, _>("content")
+                .unwrap_or_default()
+                .into_bytes();
+            let blob_id = uuid::Uuid::new_v4().to_string();
+            let sha = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            sqlx::query("INSERT INTO knowledge.blob (blob_id, content, size, sha256) VALUES ($1, $2, $3, $4)")
+                .bind(&blob_id).bind(&bytes).bind(bytes.len() as i64).bind(&sha).execute(storage.pool()).await
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge blob creation failed"))?;
+            sqlx::query("INSERT INTO knowledge.release_file (release_id, path, blob_id, size) VALUES ($1, $2, $3, $4)")
+                .bind(&release_id).bind(path_name).bind(blob_id).bind(bytes.len() as i64).execute(storage.pool()).await
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release file creation failed"))?;
+        }
         write_audit(
             &storage,
             Some(&auth.user_id),
@@ -1923,9 +2015,16 @@ async fn admin_kb_write(
         .strip_prefix("submissions/")
         .and_then(|value| value.strip_suffix("/review"))
     {
-        sqlx::query("UPDATE knowledge.submission SET status = COALESCE($1, status), reviewed_at = now(), reviewed_by = $2, review_comment = $3, updated_at = now() WHERE submission_id = $4")
+        let updated = sqlx::query("UPDATE knowledge.submission SET status = COALESCE($1, status), reviewed_at = now(), reviewed_by = $2, review_comment = $3, updated_at = now() WHERE submission_id = $4")
             .bind(request.status.as_deref()).bind(&auth.user_id).bind(request.comment.as_deref()).bind(submission_id).execute(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge review failed"))?;
+        if updated.rows_affected() == 0 {
+            return Err(admin_error(
+                StatusCode::NOT_FOUND,
+                "E_NOT_FOUND",
+                "submission not found",
+            ));
+        }
         return Ok(Json(
             json!({"submission_id": submission_id, "reviewed": true}),
         ));
@@ -1934,17 +2033,29 @@ async fn admin_kb_write(
         .strip_prefix("submissions/")
         .and_then(|value| value.strip_suffix("/apply"))
     {
-        sqlx::query("UPDATE knowledge.submission SET staged_at = now(), updated_at = now() WHERE submission_id = $1")
+        let updated = sqlx::query("UPDATE knowledge.submission SET staged_at = now(), updated_at = now() WHERE submission_id = $1")
             .bind(submission_id).execute(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge apply failed"))?;
+        if updated.rows_affected() == 0 {
+            return Err(admin_error(
+                StatusCode::NOT_FOUND,
+                "E_NOT_FOUND",
+                "submission not found",
+            ));
+        }
         return Ok(Json(
             json!({"submission_id": submission_id, "applied": true}),
         ));
     }
     if path == "nodes" {
         let node_id = uuid::Uuid::new_v4().to_string();
+        let node_name = request
+            .name
+            .as_deref()
+            .or(request.path.as_deref())
+            .unwrap_or(&node_id);
         sqlx::query("INSERT INTO knowledge.node (node_id, kind, name, title, content, metadata) VALUES ($1, 'document', $2, $2, $3, $4)")
-            .bind(&node_id).bind(request.path.as_deref().unwrap_or(&node_id)).bind(request.content.as_deref()).bind(json!({})).execute(storage.pool()).await
+            .bind(&node_id).bind(node_name).bind(request.content.as_deref()).bind(json!({})).execute(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge node creation failed"))?;
         return Ok(Json(json!({"node_id": node_id, "created": true})));
     }

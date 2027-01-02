@@ -537,7 +537,7 @@ async fn admin_me(
 
 async fn admin_html() -> Html<&'static str> {
     Html(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Coglink Center</title></head><body><main><h1>Coglink Center</h1><p>Use the Admin API to manage this Center.</p></main></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Coglink Center</title></head><body><main><h1>Coglink Center</h1><p><a href=\"/admin/login\">Sign in</a> to manage this Center.</p></main></body></html>",
     )
 }
 
@@ -548,9 +548,20 @@ async fn admin_page(axum::extract::Path(path): axum::extract::Path<String>) -> H
         "Center Admin"
     };
     let body = if path == "login" {
-        "<form method=\"post\" action=\"/api/v1/admin/session\"><label>Username <input name=\"username\" autocomplete=\"username\"></label><label>Password <input type=\"password\" name=\"password\" autocomplete=\"current-password\"></label><button type=\"submit\">Sign in</button></form>"
+        "<form id=\"login\"><label>Username <input name=\"username\" required></label><label>Password <input type=\"password\" name=\"password\" required></label><button type=\"submit\">Sign in</button><output id=\"error\"></output></form><script>document.querySelector('#login').addEventListener('submit',async(e)=>{e.preventDefault();const f=new FormData(e.target);const r=await fetch('/api/v1/admin/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:f.get('username'),password:f.get('password')})});if(r.ok){location.href='/admin/overview'}else{document.querySelector('#error').textContent=await r.text()}})</script>".to_string()
     } else {
-        "<nav><a href=\"/admin/tasks\">Tasks</a> <a href=\"/admin/devices\">Devices</a> <a href=\"/admin/clients\">Clients</a> <a href=\"/admin/connections\">Connections</a> <a href=\"/admin/kb\">Knowledge base</a> <a href=\"/admin/tokens\">Tokens</a> <a href=\"/admin/audit\">Audit</a></nav><table><thead><tr><th>Name</th><th>Status</th></tr></thead><tbody id=\"admin-data\"></tbody></table>"
+        let endpoint = match path.as_str() {
+            "tasks" => "/api/v1/admin/tasks",
+            "devices" => "/api/v1/admin/devices",
+            "connections" => "/api/v1/admin/connections",
+            "tokens" => "/api/v1/admin/tokens",
+            "audit" => "/api/v1/admin/audit",
+            "overview" => "/api/v1/admin/overview",
+            _ => "",
+        };
+        format!(
+            "<nav><a href=\"/admin/overview\">Overview</a> <a href=\"/admin/tasks\">Tasks</a> <a href=\"/admin/devices\">Devices</a> <a href=\"/admin/clients\">Clients</a> <a href=\"/admin/connections\">Connections</a> <a href=\"/admin/kb\">Knowledge base</a> <a href=\"/admin/tokens\">Tokens</a> <a href=\"/admin/audit\">Audit</a></nav><h2>{path}</h2><table><tbody id=\"admin-data\"></tbody></table><pre id=\"error\"></pre><script>fetch('{endpoint}').then(async(r)=>{{const v=await r.json();if(!r.ok)throw v;document.querySelector('#admin-data').innerHTML=Object.entries(v).map(([k,val])=>'<tr><td>'+k+'</td><td>'+String(val)+'</td></tr>').join('')}}).catch(e=>document.querySelector('#error').textContent=JSON.stringify(e))</script>"
+        )
     };
     Html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><h1>{title}</h1>{body}</main></body></html>"

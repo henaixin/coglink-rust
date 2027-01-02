@@ -74,6 +74,7 @@ struct AppState {
     client_secret: String,
     outbox_inflight: Arc<Mutex<HashMap<i64, bool>>>,
     idempotency: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    kb_write_lock: Arc<Mutex<()>>,
     session_secret: String,
 }
 
@@ -347,6 +348,12 @@ fn valid_states(value: Option<&str>) -> Result<(), (StatusCode, Json<serde_json:
         }
     }
     Ok(())
+}
+
+fn valid_kb_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.split('/').any(|part| part == ".." || part.is_empty())
 }
 
 fn redact_sensitive_value(value: serde_json::Value) -> serde_json::Value {
@@ -1026,7 +1033,7 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
         _ => "",
     };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url,method='POST',body='{{}}'){{const r=await fetch(url,{{method,headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('form[data-cancel]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/tasks/'+f.dataset.cancel+'/cancel')}});document.querySelectorAll('form[data-close]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/connections/'+f.dataset.close+'/close')}});const detail=document.querySelector('form[data-detail-action]');if(detail)detail.onsubmit=e=>{{e.preventDefault();action(endpoint+'/cancel')}};const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);await action('/api/v1/admin/clients','POST',JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}}))}};const deleteForm=document.querySelector('#delete-client');if(deleteForm)deleteForm.onsubmit=e=>{{e.preventDefault();action(endpoint,'DELETE')}};const editForm=document.querySelector('#edit-client');if(editForm)editForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(editForm);action(endpoint,'PUT',JSON.stringify({{name:f.get('name')}}))}};const draft=document.querySelector('#kb-draft');if(draft)draft.onsubmit=e=>{{e.preventDefault();const f=new FormData(draft);action('/api/v1/admin/kb/draft/files','POST',JSON.stringify({{path:f.get('path'),content:f.get('content'),expected_revision:1}}))}};const submit=document.querySelector('#kb-submit');if(submit)submit.onsubmit=e=>{{e.preventDefault();const f=new FormData(submit);action('/api/v1/admin/kb/submissions','POST',JSON.stringify({{path:f.get('path'),status:'pending'}}))}};const release=document.querySelector('#kb-release');if(release)release.onsubmit=e=>{{e.preventDefault();const f=new FormData(release);action('/api/v1/admin/kb/releases','POST',JSON.stringify({{version:f.get('version'),summary:'发布草稿'}}))}};const tokenForm=document.querySelector('#create-token');if(tokenForm)tokenForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(tokenForm);action('/api/v1/admin/tokens','POST',JSON.stringify({{name:f.get('name'),role:f.get('role')}}))}};const deviceFilter=document.querySelector('#device-filter');if(deviceFilter)deviceFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(deviceFilter);location.href='/admin/devices?state='+encodeURIComponent(f.get('state'))}};const auditFilter=document.querySelector('#audit-filter');if(auditFilter)auditFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(auditFilter);location.href='/admin/audit?action='+encodeURIComponent(f.get('action'))+'&result='+encodeURIComponent(f.get('result'))}};const purge=document.querySelector('#device-purge');if(purge)purge.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/edge/devices/purge','POST',JSON.stringify({{older_than_days:90,reason:'admin request',dry_run:true}}))}};</script></main></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url,method='POST',body='{{}}'){{const r=await fetch(url,{{method,headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('form[data-cancel]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/tasks/'+f.dataset.cancel+'/cancel')}});document.querySelectorAll('form[data-close]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/connections/'+f.dataset.close+'/close')}});const detail=document.querySelector('form[data-detail-action]');if(detail)detail.onsubmit=e=>{{e.preventDefault();action(endpoint+'/cancel')}};const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);await action('/api/v1/admin/clients','POST',JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}}))}};const deleteForm=document.querySelector('#delete-client');if(deleteForm)deleteForm.onsubmit=e=>{{e.preventDefault();action(endpoint,'DELETE')}};const editForm=document.querySelector('#edit-client');if(editForm)editForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(editForm);action(endpoint,'PUT',JSON.stringify({{name:f.get('name')}}))}};let draftRevision=1;fetch('/api/v1/admin/kb/draft').then(r=>r.json()).then(v=>{{draftRevision=v.revision||1}});const draft=document.querySelector('#kb-draft');if(draft)draft.onsubmit=e=>{{e.preventDefault();const f=new FormData(draft);action('/api/v1/admin/kb/draft/files','POST',JSON.stringify({{path:f.get('path'),content:f.get('content'),expected_revision:draftRevision}}))}};const submit=document.querySelector('#kb-submit');if(submit)submit.onsubmit=e=>{{e.preventDefault();const f=new FormData(submit);action('/api/v1/admin/kb/submissions','POST',JSON.stringify({{path:f.get('path'),status:'pending'}}))}};const release=document.querySelector('#kb-release');if(release)release.onsubmit=e=>{{e.preventDefault();const f=new FormData(release);action('/api/v1/admin/kb/releases','POST',JSON.stringify({{version:f.get('version'),summary:'发布草稿'}}))}};const tokenForm=document.querySelector('#create-token');if(tokenForm)tokenForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(tokenForm);action('/api/v1/admin/tokens','POST',JSON.stringify({{name:f.get('name'),role:f.get('role')}}))}};const deviceFilter=document.querySelector('#device-filter');if(deviceFilter)deviceFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(deviceFilter);location.href='/admin/devices?state='+encodeURIComponent(f.get('state'))}};const auditFilter=document.querySelector('#audit-filter');if(auditFilter)auditFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(auditFilter);location.href='/admin/audit?action='+encodeURIComponent(f.get('action'))+'&result='+encodeURIComponent(f.get('result'))}};const purge=document.querySelector('#device-purge');if(purge)purge.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/edge/devices/purge','POST',JSON.stringify({{older_than_days:90,reason:'admin request',dry_run:true}}))}};</script></main></body></html>",
         html_escape(path),
         endpoint
     )
@@ -1701,6 +1708,9 @@ async fn admin_kb(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     require_role(&auth, "viewer")?;
+    if path == "draft" || path.starts_with("draft/") || path == "release-confirm" {
+        require_role(&auth, "operator")?;
+    }
     let Some(storage) = state.storage else {
         return Err(admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1818,9 +1828,10 @@ async fn admin_kb(
         }
         value if value.starts_with("releases/") => {
             let release_path = value.trim_start_matches("releases/");
-            let (version, documents) = release_path
+            let (version, _documents) = release_path
                 .split_once("/documents")
                 .unwrap_or((release_path, ""));
+            let is_documents = release_path.contains("/documents");
             let release = sqlx::query("SELECT release_id, version, summary, revision, created_at FROM knowledge.release WHERE version = $1 OR release_id = $1")
                 .bind(version).fetch_optional(storage.pool()).await
                 .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release lookup failed"))?;
@@ -1831,7 +1842,7 @@ async fn admin_kb(
                     "knowledge release not found",
                 ));
             };
-            if documents.is_empty() {
+            if !is_documents {
                 return Ok(Json(
                     json!({"release_id": release.get::<String, _>("release_id"), "version": release.get::<Option<String>, _>("version"), "summary": release.get::<Option<String>, _>("summary"), "revision": release.get::<i64, _>("revision"), "created_at": release.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}),
                 ));
@@ -1856,10 +1867,11 @@ async fn admin_kb_write(
     headers: HeaderMap,
     Path(path): Path<String>,
     Json(request): Json<AdminKbWriteRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
-    require_role(&auth, "operator")?;
+    require_role(&auth, "admin")?;
     require_csrf(&auth, &headers)?;
+    let _kb_write_guard = state.kb_write_lock.lock().await;
     let Some(storage) = state.storage else {
         return Err(admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1879,6 +1891,13 @@ async fn admin_kb_write(
                     "path is required",
                 )
             })?;
+        if !valid_kb_path(&file_path) {
+            return Err(admin_error(
+                StatusCode::BAD_REQUEST,
+                "E_INVALID_PARAMS",
+                "invalid draft path",
+            ));
+        }
         let content = request.content.clone().unwrap_or_default();
         let current = sqlx::query("SELECT node_id, metadata->>'revision' AS revision FROM knowledge.node WHERE name = $1 AND enabled = true ORDER BY updated_at DESC LIMIT 1")
             .bind(&file_path).fetch_optional(storage.pool()).await
@@ -1919,8 +1938,9 @@ async fn admin_kb_write(
             "succeeded",
         )
         .await;
-        return Ok(Json(
-            json!({"path": file_path, "content": content, "revision": revision}),
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"path": file_path, "content": content, "revision": revision})),
         ));
     }
     if path == "submissions" {
@@ -1937,8 +1957,11 @@ async fn admin_kb_write(
             "succeeded",
         )
         .await;
-        return Ok(Json(
-            json!({"submission_id": submission_id, "status": request.status.unwrap_or_else(|| "pending".to_owned())}),
+        return Ok((
+            StatusCode::CREATED,
+            Json(
+                json!({"submission_id": submission_id, "status": request.status.unwrap_or_else(|| "pending".to_owned())}),
+            ),
         ));
     }
     if path == "releases" {
@@ -2007,8 +2030,9 @@ async fn admin_kb_write(
             "succeeded",
         )
         .await;
-        return Ok(Json(
-            json!({"release_id": release_id, "version": version, "revision": revision}),
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({"release_id": release_id, "version": version, "revision": revision})),
         ));
     }
     if let Some(submission_id) = path
@@ -2025,13 +2049,14 @@ async fn admin_kb_write(
                 "submission not found",
             ));
         }
-        return Ok(Json(
-            json!({"submission_id": submission_id, "reviewed": true}),
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"submission_id": submission_id, "reviewed": true})),
         ));
     }
     if let Some(submission_id) = path
         .strip_prefix("submissions/")
-        .and_then(|value| value.strip_suffix("/apply"))
+        .and_then(|value| value.strip_suffix("/apply-to-draft"))
     {
         let updated = sqlx::query("UPDATE knowledge.submission SET staged_at = now(), updated_at = now() WHERE submission_id = $1")
             .bind(submission_id).execute(storage.pool()).await
@@ -2043,8 +2068,9 @@ async fn admin_kb_write(
                 "submission not found",
             ));
         }
-        return Ok(Json(
-            json!({"submission_id": submission_id, "applied": true}),
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"submission_id": submission_id, "applied": true})),
         ));
     }
     if path == "nodes" {
@@ -2057,7 +2083,10 @@ async fn admin_kb_write(
         sqlx::query("INSERT INTO knowledge.node (node_id, kind, name, title, content, metadata) VALUES ($1, 'document', $2, $2, $3, $4)")
             .bind(&node_id).bind(node_name).bind(request.content.as_deref()).bind(json!({})).execute(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge node creation failed"))?;
-        return Ok(Json(json!({"node_id": node_id, "created": true})));
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({"node_id": node_id, "name": node_name, "created": true})),
+        ));
     }
     Err(admin_error(
         StatusCode::NOT_FOUND,
@@ -2072,7 +2101,7 @@ async fn admin_kb_delete(
     Path(path): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
-    require_role(&auth, "operator")?;
+    require_role(&auth, "admin")?;
     require_csrf(&auth, &headers)?;
     let Some(storage) = state.storage else {
         return Err(admin_error(
@@ -2082,6 +2111,13 @@ async fn admin_kb_delete(
         ));
     };
     let file_path = path.strip_prefix("draft/files/").unwrap_or(&path);
+    if !valid_kb_path(file_path) {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "invalid draft path",
+        ));
+    }
     let deleted = sqlx::query("UPDATE knowledge.node SET enabled = false, updated_at = now() WHERE name = $1 AND enabled = true")
         .bind(file_path).execute(storage.pool()).await
         .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge draft delete failed"))?;
@@ -3969,6 +4005,7 @@ async fn main() {
         client_secret: center.security.client_secret,
         outbox_inflight: Arc::new(Mutex::new(HashMap::new())),
         idempotency: Arc::new(Mutex::new(HashMap::new())),
+        kb_write_lock: Arc::new(Mutex::new(())),
         session_secret: center.security.session_secret,
     };
     start_outbox_worker(state.clone());

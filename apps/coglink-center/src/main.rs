@@ -76,6 +76,7 @@ struct AdminAuth {
     role: String,
     csrf: String,
     actor_type: &'static str,
+    username: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,7 +152,7 @@ async fn admin_auth(
         });
     if let Some(token) = bearer {
         let prefix = &token[..token.len().min(8)];
-        let row = sqlx::query("SELECT token_id, user_id, role, enabled, expires_at, revoked_at, token_hash FROM admin.token WHERE token_prefix = $1 OR token_prefix = ''")
+        let row = sqlx::query("SELECT t.token_id, t.user_id, t.role, t.enabled, t.expires_at, t.revoked_at, t.token_hash, u.email FROM admin.token t LEFT JOIN admin.user u ON u.user_id = t.user_id WHERE t.token_prefix = $1 OR t.token_prefix = ''")
             .bind(prefix).fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token lookup failed"))?
             .into_iter().find(|row| verify_argon2_or_legacy(token, row.get::<String, _>("token_hash").as_str()));
         let Some(row) = row else {
@@ -184,6 +185,7 @@ async fn admin_auth(
             role: row.get("role"),
             csrf: String::new(),
             actor_type: "token",
+            username: row.get::<Option<String>, _>("email").unwrap_or_default(),
         });
     }
     let Some(session_id) = cookie_value(headers, "coglink_admin_session") else {
@@ -207,7 +209,7 @@ async fn admin_auth(
             "admin session signature is invalid",
         ));
     }
-    let row = sqlx::query("SELECT s.session_id, s.user_id, s.csrf_hash, s.expires_at, s.revoked_at, u.role, u.disabled FROM admin.session s JOIN admin.user u ON u.user_id = s.user_id WHERE s.session_id = $1")
+    let row = sqlx::query("SELECT s.session_id, s.user_id, s.csrf_hash, s.expires_at, s.revoked_at, u.role, u.disabled, u.email FROM admin.session s JOIN admin.user u ON u.user_id = s.user_id WHERE s.session_id = $1")
         .bind(&session_id).fetch_optional(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "admin session lookup failed"))?;
     let Some(row) = row else {
         return Err(admin_error(
@@ -233,6 +235,7 @@ async fn admin_auth(
             .get::<Option<String>, _>("csrf_hash")
             .unwrap_or_default(),
         actor_type: "user",
+        username: row.get("email"),
     })
 }
 
@@ -367,6 +370,7 @@ async fn admin_login(
     let csrf = uuid::Uuid::new_v4().to_string();
     let csrf_hash = hash_secret(&csrf);
     let user_id = row.get::<String, _>("user_id");
+    let username = request.email.trim().to_owned();
     sqlx::query(
         "UPDATE admin.session SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
     )
@@ -422,7 +426,7 @@ async fn admin_login(
     Ok((
         headers,
         Json(
-            json!({"authenticated": true, "user": {"user_id": user_id, "role": row.get::<String, _>("role")}, "csrf_token": csrf, "expires_at": chrono::Utc::now() + chrono::Duration::hours(8)}),
+            json!({"user": {"user_id": user_id, "username": username, "role": row.get::<String, _>("role")}, "csrf_token": csrf, "expires_at": chrono::Utc::now() + chrono::Duration::hours(8)}),
         ),
     ))
 }
@@ -458,7 +462,7 @@ async fn admin_session(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     Ok(Json(
-        json!({"authenticated": true, "user": {"user_id": auth.user_id, "role": auth.role}, "csrf_required": auth.session_id.is_some()}),
+        json!({"user": {"user_id": auth.user_id, "username": auth.username, "role": auth.role}, "actor_type": auth.actor_type, "csrf_required": auth.session_id.is_some(), "csrf_header": "X-CSRF-Token"}),
     ))
 }
 
@@ -526,7 +530,7 @@ async fn admin_me(
     let auth = admin_auth(&state, &headers).await?;
     require_role(&auth, "viewer")?;
     Ok(Json(
-        json!({"user_id": auth.user_id, "role": auth.role, "actor_type": auth.actor_type, "csrf_required": auth.session_id.is_some(), "csrf_header": "X-CSRF-Token"}),
+        json!({"user": {"user_id": auth.user_id, "username": auth.username, "role": auth.role}, "actor_type": auth.actor_type, "csrf_required": auth.session_id.is_some(), "csrf_header": "X-CSRF-Token"}),
     ))
 }
 
@@ -840,7 +844,7 @@ async fn admin_revoke_token(
         || !token_row.get::<bool, _>("enabled")
     {
         return Ok(Json(
-            json!({"token_id": token_id, "revoked": false, "revoked_at": token_row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")}),
+            json!({"token_id": token_id, "revoked": true, "revoked_at": token_row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")}),
         ));
     }
     if token_row.get::<String, _>("role") == "admin" {
@@ -982,7 +986,8 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                 let Ok(request) = serde_json::from_value::<RegisterMessage>(value) else {
                     continue;
                 };
-                let authenticated = request.protocol == coglink_protocol::ws::PROTOCOL_VERSION
+                let protocol_ok = request.protocol == coglink_protocol::ws::PROTOCOL_VERSION;
+                let authenticated = protocol_ok
                     && expected_role == Some(request.role)
                     && authenticate(&state, &request).await;
                 let response = RegisteredMessage::new(
@@ -993,8 +998,16 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                     Some(30_000),
                     (!authenticated).then(|| {
                         coglink_protocol::ErrorObject::new(
-                            coglink_protocol::ErrorCode::EEdgeToken,
-                            "registration credentials were rejected",
+                            if !protocol_ok {
+                                coglink_protocol::ErrorCode::EProtocolVersion
+                            } else {
+                                coglink_protocol::ErrorCode::EEdgeToken
+                            },
+                            if !protocol_ok {
+                                "unsupported websocket protocol version"
+                            } else {
+                                "registration credentials were rejected"
+                            },
                             coglink_protocol::ErrorSource::Center,
                             "",
                         )
@@ -2016,6 +2029,7 @@ mod tests {
             role: "viewer".into(),
             csrf: String::new(),
             actor_type: "user",
+            username: "u@example.test".into(),
         };
         assert!(require_role(&viewer, "viewer").is_ok());
         assert!(require_role(&viewer, "operator").is_err());

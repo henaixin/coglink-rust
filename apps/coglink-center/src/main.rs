@@ -842,7 +842,8 @@ async fn admin_me(
 }
 
 async fn admin_root(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if admin_auth(&state, &headers).await.is_err() {
+    let page_auth = admin_auth(&state, &headers).await;
+    if page_auth.is_err() {
         return Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header("location", "/admin/login?next=%2F")
@@ -1045,7 +1046,8 @@ async fn admin_page(
     Path(path): Path<String>,
     Query(page_query): Query<HashMap<String, String>>,
 ) -> Response {
-    if admin_auth(&state, &headers).await.is_err() {
+    let page_auth = admin_auth(&state, &headers).await;
+    if page_auth.is_err() {
         return Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(
@@ -1054,6 +1056,14 @@ async fn admin_page(
             )
             .body(Body::empty())
             .expect("valid redirect");
+    }
+    if (path == "kb" || path.starts_with("kb/"))
+        && page_auth.as_ref().is_ok_and(|auth| auth.role != "admin")
+    {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from("forbidden"))
+            .expect("valid forbidden response");
     }
     let value = match path.as_str() {
         "tasks" => admin_tasks(
@@ -1709,7 +1719,7 @@ async fn admin_kb(
     let auth = admin_auth(&state, &headers).await?;
     require_role(&auth, "viewer")?;
     if path == "draft" || path.starts_with("draft/") || path == "release-confirm" {
-        require_role(&auth, "operator")?;
+        require_role(&auth, "admin")?;
     }
     let Some(storage) = state.storage else {
         return Err(admin_error(
@@ -1780,6 +1790,21 @@ async fn admin_kb(
                 json!({"path": row.get::<Option<String>, _>("name"), "content": row.get::<Option<String>, _>("content").unwrap_or_default(), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")}),
             ))
         }
+        value if value.starts_with("nodes/") => {
+            let node_id = value.trim_start_matches("nodes/");
+            let row = sqlx::query("SELECT node_id, kind, name, title, content, metadata, enabled, created_at, updated_at FROM knowledge.node WHERE node_id = $1")
+                .bind(node_id).fetch_optional(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge node lookup failed"))?;
+            let Some(row) = row else {
+                return Err(admin_error(
+                    StatusCode::NOT_FOUND,
+                    "E_NOT_FOUND",
+                    "knowledge node not found",
+                ));
+            };
+            Ok(Json(
+                json!({"node_id": row.get::<String, _>("node_id"), "kind": row.get::<String, _>("kind"), "name": row.get::<Option<String>, _>("name"), "title": row.get::<Option<String>, _>("title"), "content": redact_sensitive_value(json!(row.get::<Option<String>, _>("content").unwrap_or_default())), "metadata": redact_sensitive_value(row.get::<serde_json::Value, _>("metadata")), "enabled": row.get::<bool, _>("enabled"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")}),
+            ))
+        }
         "nodes" => {
             let rows = sqlx::query("SELECT node_id, kind, name, title, enabled, created_at, updated_at FROM knowledge.node ORDER BY created_at DESC LIMIT 200")
                 .fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge node list failed"))?;
@@ -1802,7 +1827,15 @@ async fn admin_kb(
                 json!({"submission_id": row.get::<String, _>("submission_id"), "node_id": row.get::<Option<String>, _>("node_id"), "summary": row.get::<Option<String>, _>("summary"), "status": row.get::<String, _>("status"), "payload": redact_sensitive_value(row.get::<serde_json::Value, _>("payload")), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"), "reviewed_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("reviewed_at"), "review_comment": row.get::<Option<String>, _>("review_comment"), "staged_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("staged_at")}),
             ))
         }
-        "release-confirm" => Ok(Json(json!({"releases": []}))),
+        "release-confirm" => {
+            let revision: i64 = sqlx::query_scalar("SELECT COALESCE(MAX((metadata->>'revision')::bigint), 0) FROM knowledge.node WHERE enabled = true").fetch_one(storage.pool()).await.unwrap_or_default();
+            let files = sqlx::query("SELECT name, content FROM knowledge.node WHERE enabled = true AND name IS NOT NULL ORDER BY name").fetch_all(storage.pool()).await
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "release confirmation lookup failed"))?;
+            let file_count = files.len();
+            Ok(Json(
+                json!({"revision": revision.max(1), "files": files.into_iter().map(|row| json!({"path": row.get::<String, _>("name"), "content": redact_sensitive_value(json!(row.get::<Option<String>, _>("content").unwrap_or_default()))})).collect::<Vec<_>>(), "file_count": file_count}),
+            ))
+        }
         "search" => {
             let search = query.get("q").cloned().unwrap_or_default();
             if search.trim().is_empty() {
@@ -1988,6 +2021,15 @@ async fn admin_kb_write(
                 .fetch_one(storage.pool())
                 .await
                 .unwrap_or_default();
+        if let Some(expected_revision) = request.expected_revision
+            && expected_revision != revision.max(1)
+        {
+            return Err(admin_error(
+                StatusCode::CONFLICT,
+                "E_KB_REVISION_CONFLICT",
+                "draft revision is stale",
+            ));
+        }
         sqlx::query("INSERT INTO knowledge.release (release_id, version, summary, created_by, revision, metadata) VALUES ($1, $2, $3, $4, $5, $6)")
             .bind(&release_id).bind(&version).bind(request.summary.as_deref().or(request.comment.as_deref())).bind(&auth.user_id).bind(revision).bind(json!({})).execute(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release creation failed"))?;

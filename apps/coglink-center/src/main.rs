@@ -1639,15 +1639,17 @@ async fn enroll(
     Json(request): Json<EnrollmentRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     if request.token.trim().is_empty() || request.device_name.trim().is_empty() {
-        return Err((
+        return Err(admin_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "token and device_name are required"})),
+            "E_INVALID_PARAMS",
+            "token and device_name are required",
         ));
     }
     if state.enrollment_token.as_deref() != Some(request.token.as_str()) {
-        return Err((
+        return Err(admin_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "enrollment token rejected"})),
+            "E_AUTH_UNAUTHORIZED",
+            "enrollment token rejected",
         ));
     }
     let device_secret = uuid::Uuid::new_v4().to_string();

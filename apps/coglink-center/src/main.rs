@@ -79,6 +79,7 @@ struct AdminAuth {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LoginRequest {
     #[serde(alias = "username")]
     email: String,
@@ -86,6 +87,7 @@ struct LoginRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateTokenRequest {
     #[serde(default)]
     name: String,
@@ -142,7 +144,11 @@ async fn admin_auth(
     let bearer = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        });
     if let Some(token) = bearer {
         let prefix = &token[..token.len().min(8)];
         let row = sqlx::query("SELECT token_id, user_id, role, enabled, expires_at, revoked_at, token_hash FROM admin.token WHERE token_prefix = $1 OR token_prefix = ''")
@@ -174,7 +180,7 @@ async fn admin_auth(
             .await;
         return Ok(AdminAuth {
             session_id: None,
-            user_id: row.get("user_id"),
+            user_id: row.get::<Option<String>, _>("user_id").unwrap_or_default(),
             role: row.get("role"),
             csrf: String::new(),
             actor_type: "token",
@@ -305,6 +311,13 @@ async fn admin_login(
         ));
     };
     let key = request.email.trim().to_lowercase();
+    if request.email.chars().count() > 128 || request.password.chars().count() > 1024 {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "credential length is invalid",
+        ));
+    }
     {
         let attempts = state.login_attempts.lock().await;
         if let Some(window) = attempts.get(&key)
@@ -402,7 +415,7 @@ async fn admin_login(
     headers.append(
         "set-cookie",
         HeaderValue::from_str(&format!(
-            "coglink_admin_csrf={csrf}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800{secure_flag}"
+            "coglink_admin_csrf={csrf}; SameSite=Lax; Path=/; Max-Age=28800{secure_flag}"
         ))
         .expect("valid CSRF cookie"),
     );
@@ -445,7 +458,7 @@ async fn admin_session(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     Ok(Json(
-        json!({"authenticated": true, "user_id": auth.user_id, "role": auth.role, "csrf_required": auth.session_id.is_some()}),
+        json!({"authenticated": true, "user": {"user_id": auth.user_id, "role": auth.role}, "csrf_required": auth.session_id.is_some()}),
     ))
 }
 
@@ -490,7 +503,7 @@ async fn admin_logout(
     );
     response.append(
         "set-cookie",
-        HeaderValue::from_static("coglink_admin_csrf=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+        HeaderValue::from_static("coglink_admin_csrf=; SameSite=Lax; Path=/; Max-Age=0"),
     );
     if let Some(storage) = state.storage.clone() {
         write_audit(
@@ -678,7 +691,7 @@ async fn admin_tokens(
         ));
     };
     let rows = sqlx::query("SELECT token_id, name, scopes, role, enabled, expires_at, last_used_at, created_at, revoked_at, token_prefix FROM admin.token ORDER BY created_at DESC").fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token query failed"))?;
-    let tokens = rows.into_iter().map(|row| json!({"token_id": row.get::<String, _>("token_id"), "name": row.get::<String, _>("name"), "prefix": row.get::<String, _>("token_prefix"), "scopes": row.get::<serde_json::Value, _>("scopes"), "role": row.get::<String, _>("role"), "enabled": row.get::<bool, _>("enabled"), "expires_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at"), "last_used_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_used_at"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "revoked_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")})).collect::<Vec<_>>();
+    let tokens = rows.into_iter().map(|row| json!({"token_id": row.get::<String, _>("token_id"), "name": row.get::<String, _>("name"), "prefix": row.get::<String, _>("token_prefix"), "role": row.get::<String, _>("role"), "enabled": row.get::<bool, _>("enabled"), "expires_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at"), "last_used_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_used_at"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "revoked_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")})).collect::<Vec<_>>();
     Ok(Json(json!({"tokens": tokens})))
 }
 
@@ -707,6 +720,13 @@ async fn admin_create_token(
             StatusCode::BAD_REQUEST,
             "E_INVALID_PARAMS",
             "name is required",
+        ));
+    }
+    if request.name.chars().count() > 128 {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "token name is too long",
         ));
     }
     let Some(storage) = state.storage else {
@@ -778,10 +798,27 @@ async fn admin_revoke_token(
             "storage is unavailable",
         ));
     };
+    let mut tx = storage.pool().begin().await.map_err(|_| {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_STORAGE",
+            "token transaction failed",
+        )
+    })?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('coglink.admin.token.revoke'))")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| {
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "E_STORAGE",
+                "token lock failed",
+            )
+        })?;
     let token_row =
         sqlx::query("SELECT role, enabled, revoked_at FROM admin.token WHERE token_id = $1")
             .bind(&token_id)
-            .fetch_optional(storage.pool())
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|_| {
                 admin_error(
@@ -807,7 +844,7 @@ async fn admin_revoke_token(
         ));
     }
     if token_row.get::<String, _>("role") == "admin" {
-        let active_admins: i64 = sqlx::query_scalar("SELECT count(*) FROM admin.token WHERE role = 'admin' AND enabled = true AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())").fetch_one(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token count failed"))?;
+        let active_admins: i64 = sqlx::query_scalar("SELECT count(*) FROM admin.token WHERE role = 'admin' AND enabled = true AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())").fetch_one(&mut *tx).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token count failed"))?;
         if active_admins <= 1 {
             return Err(admin_error(
                 StatusCode::CONFLICT,
@@ -820,7 +857,7 @@ async fn admin_revoke_token(
     sqlx::query("UPDATE admin.token SET revoked_at = $1, enabled = false WHERE token_id = $2")
         .bind(revoked_at)
         .bind(&token_id)
-        .execute(storage.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|_| {
             admin_error(
@@ -829,6 +866,13 @@ async fn admin_revoke_token(
                 "token revocation failed",
             )
         })?;
+    tx.commit().await.map_err(|_| {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_STORAGE",
+            "token transaction commit failed",
+        )
+    })?;
     write_audit(
         &storage,
         Some(&auth.user_id),
@@ -938,8 +982,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState, expected_role: Opt
                 let Ok(request) = serde_json::from_value::<RegisterMessage>(value) else {
                     continue;
                 };
-                let authenticated =
-                    expected_role == Some(request.role) && authenticate(&state, &request).await;
+                let authenticated = request.protocol == coglink_protocol::ws::PROTOCOL_VERSION
+                    && expected_role == Some(request.role)
+                    && authenticate(&state, &request).await;
                 let response = RegisteredMessage::new(
                     request.request_id,
                     authenticated,

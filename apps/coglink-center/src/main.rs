@@ -157,8 +157,10 @@ struct CreateEnrollTokenRequest {
     batch: String,
     #[serde(default = "default_enroll_uses")]
     max_uses: i32,
-    #[serde(default = "default_enroll_days")]
-    expires_days: i64,
+    #[serde(default)]
+    expires_days: Option<i64>,
+    #[serde(default)]
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,9 +186,6 @@ struct AdminKbWriteRequest {
 
 fn default_enroll_uses() -> i32 {
     1000
-}
-fn default_enroll_days() -> i64 {
-    365
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1039,11 +1038,11 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
         value if value.starts_with("clients/") => {
             "<form id=\"edit-client\"><label>名称 <input name=\"name\"></label><button type=\"submit\">保存</button></form><form id=\"delete-client\"><button type=\"submit\">删除客户端</button></form>"
         }
-        value if value == "kb" || value.starts_with("kb/") => {
-            "<form id=\"kb-draft\"><label>路径 <input name=\"path\" required></label><textarea name=\"content\"></textarea><button>保存草稿</button></form><form id=\"kb-submit\"><input name=\"path\" placeholder=\"提交路径\"><button>提交审核</button></form><form id=\"kb-release\"><input name=\"version\" placeholder=\"版本\"><button>发布</button></form>"
-        }
         "kb/release-confirm" => {
             "<form id=\"release-confirm\"><input type=\"hidden\" name=\"expected_revision\" value=\"1\"><label>版本 <input name=\"version\" required></label><label>摘要 <input name=\"summary\"></label><button>确认发布</button></form>"
+        }
+        value if value == "kb" || value.starts_with("kb/") => {
+            "<form id=\"kb-draft\"><label>路径 <input name=\"path\" required></label><textarea name=\"content\"></textarea><button>保存草稿</button></form><form id=\"kb-submit\"><input name=\"path\" placeholder=\"提交路径\"><button>提交审核</button></form><form id=\"kb-release\"><input name=\"version\" placeholder=\"版本\"><button>发布</button></form>"
         }
         "tokens" => {
             "<form id=\"create-token\"><input name=\"name\" required><select name=\"role\"><option>viewer</option><option>operator</option><option>admin</option></select><button>创建令牌</button></form>"
@@ -1185,7 +1184,12 @@ async fn request_id(mut request: Request, next: Next) -> Response {
     let response = next.run(request).await;
     let status = response.status();
     let (mut parts, body) = response.into_parts();
-    if status.is_client_error() || status.is_server_error() {
+    let is_html = parts
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html"));
+    if (status.is_client_error() || status.is_server_error()) && !is_html {
         let bytes = to_bytes(body, 1024 * 1024).await.unwrap_or_default();
         let mut value = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| {
             let message = String::from_utf8_lossy(&bytes).trim().to_owned();
@@ -2525,6 +2529,16 @@ async fn admin_edge_write(
             .and_then(|body| body.0.get("older_than_days"))
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(90);
+        let reason = body
+            .as_ref()
+            .and_then(|body| body.0.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let dry_run = body
+            .as_ref()
+            .and_then(|body| body.0.get("dry_run"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
         if older_than_days < 1 {
             return Err(admin_error(
                 StatusCode::BAD_REQUEST,
@@ -2532,11 +2546,48 @@ async fn admin_edge_write(
                 "older_than_days must be positive",
             ));
         }
-        let rows = sqlx::query("UPDATE forward.principal SET enabled = false, purged_at = now(), purge_reason = 'admin_purge' WHERE role = 'edge' AND purged_at IS NULL AND last_seen_at IS NOT NULL AND last_seen_at < now() - ($1 || ' days')::interval RETURNING entity_id")
+        if reason.trim().is_empty() {
+            return Err(admin_error(
+                StatusCode::BAD_REQUEST,
+                "E_INVALID_PARAMS",
+                "reason is required",
+            ));
+        }
+        let state_filter = body.as_ref().and_then(|body| body.0.get("state"));
+        if state_filter.is_some_and(|value| {
+            value
+                .as_array()
+                .is_some_and(|states| !states.iter().any(|state| state.as_str() == Some("active")))
+        }) {
+            return Ok(Json(
+                json!({"purged": 0, "dry_run": dry_run, "devices": []}),
+            ));
+        }
+        let rows = sqlx::query("SELECT entity_id FROM forward.principal WHERE role = 'edge' AND purged_at IS NULL AND enabled = true AND last_seen_at IS NOT NULL AND last_seen_at < now() - ($1 || ' days')::interval")
             .bind(older_than_days.to_string()).fetch_all(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "edge purge failed"))?;
+        let devices = rows
+            .iter()
+            .map(|row| row.get::<String, _>("entity_id"))
+            .collect::<Vec<_>>();
+        if !dry_run {
+            for device_id in &devices {
+                sqlx::query("UPDATE forward.principal SET enabled = false, purged_at = now(), purge_reason = $1 WHERE entity_id = $2 AND role = 'edge'")
+                    .bind(reason).bind(device_id).execute(storage.pool()).await
+                    .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "edge purge failed"))?;
+            }
+        }
+        write_audit(
+            &storage,
+            Some(&auth.user_id),
+            "edge_purge",
+            "admin.edge.device",
+            "",
+            "succeeded",
+        )
+        .await;
         return Ok(Json(
-            json!({"purged": rows.len(), "dry_run": body.as_ref().and_then(|body| body.0.get("dry_run")).and_then(serde_json::Value::as_bool).unwrap_or(false)}),
+            json!({"purged": devices.len(), "dry_run": dry_run, "devices": devices}),
         ));
     }
     let Some((device_id, action)) = path.rsplit_once('/') else {
@@ -2604,7 +2655,8 @@ async fn admin_create_enroll_token(
     require_csrf(&auth, &headers)?;
     if request.batch.trim().is_empty()
         || !(1..=1_000_000).contains(&request.max_uses)
-        || !(1..=3650).contains(&request.expires_days)
+        || (request.expires_at.is_none() && !matches!(request.expires_days, None | Some(1..=3650)))
+        || (request.expires_at.is_some() && request.expires_days.is_some())
     {
         return Err(admin_error(
             StatusCode::BAD_REQUEST,
@@ -2621,7 +2673,9 @@ async fn admin_create_enroll_token(
     };
     let enroll_id = uuid::Uuid::new_v4().to_string();
     let token = format!("edge_enroll-{}", uuid::Uuid::new_v4());
-    let expires_at = chrono::Utc::now() + chrono::Duration::days(request.expires_days);
+    let expires_at = request.expires_at.unwrap_or_else(|| {
+        chrono::Utc::now() + chrono::Duration::days(request.expires_days.unwrap_or(365))
+    });
     sqlx::query("INSERT INTO forward.edge_enroll_token (enroll_id, token_hash, batch_label, max_uses, expires_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(&enroll_id).bind(hash_secret(&token)).bind(request.batch.trim()).bind(request.max_uses).bind(expires_at).execute(storage.pool()).await
         .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "enrollment token creation failed"))?;
@@ -4125,9 +4179,11 @@ fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/admin/edge/enroll-tokens",
-            get(admin_edge_enroll_tokens)
-                .post(admin_create_enroll_token)
-                .delete(admin_delete_enroll_token),
+            get(admin_edge_enroll_tokens).post(admin_create_enroll_token),
+        )
+        .route(
+            "/api/v1/admin/edge/enroll-tokens/{enroll_id}",
+            delete(admin_delete_enroll_token),
         )
         .route("/api/v1/client/enroll", post(client_enroll))
         .route("/api/v1/kb/snapshot", get(snapshot).post(snapshot))

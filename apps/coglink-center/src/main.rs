@@ -875,7 +875,7 @@ async fn admin_login_form(
         .as_deref()
         .filter(|value| value.starts_with('/') && !value.starts_with("//"))
         .unwrap_or("/admin/overview");
-    let (cookies, _) = admin_login(
+    let login = admin_login(
         State(state),
         headers,
         Json(LoginRequest {
@@ -883,7 +883,27 @@ async fn admin_login_form(
             password: form.password,
         }),
     )
-    .await?;
+    .await;
+    let (cookies, _) = match login {
+        Ok(value) => value,
+        Err((status, Json(value))) => {
+            let message = value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("登录失败");
+            let html = format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center 登录</title></head><body><main><h1>Center 登录</h1><p id=\"error\">{}</p><form id=\"login\" method=\"post\" action=\"/admin/login\"><label>用户名 <input name=\"username\" required></label><label>密码 <input name=\"password\" type=\"password\" required></label><input name=\"next\" type=\"hidden\" value=\"{}\"><button type=\"submit\">登录</button></form></main></body></html>",
+                html_escape(message),
+                html_escape(next)
+            );
+            return Ok(Response::builder()
+                .status(status)
+                .header("content-type", "text/html; charset=utf-8")
+                .body(Body::from(html))
+                .expect("valid login error response"));
+        }
+    };
     let mut response = Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header("location", next)
@@ -1022,6 +1042,9 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
         value if value == "kb" || value.starts_with("kb/") => {
             "<form id=\"kb-draft\"><label>路径 <input name=\"path\" required></label><textarea name=\"content\"></textarea><button>保存草稿</button></form><form id=\"kb-submit\"><input name=\"path\" placeholder=\"提交路径\"><button>提交审核</button></form><form id=\"kb-release\"><input name=\"version\" placeholder=\"版本\"><button>发布</button></form>"
         }
+        "kb/release-confirm" => {
+            "<form id=\"release-confirm\"><input type=\"hidden\" name=\"expected_revision\" value=\"1\"><label>版本 <input name=\"version\" required></label><label>摘要 <input name=\"summary\"></label><button>确认发布</button></form>"
+        }
         "tokens" => {
             "<form id=\"create-token\"><input name=\"name\" required><select name=\"role\"><option>viewer</option><option>operator</option><option>admin</option></select><button>创建令牌</button></form>"
         }
@@ -1034,7 +1057,7 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
         _ => "",
     };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url,method='POST',body='{{}}'){{const r=await fetch(url,{{method,headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('form[data-cancel]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/tasks/'+f.dataset.cancel+'/cancel')}});document.querySelectorAll('form[data-close]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/connections/'+f.dataset.close+'/close')}});const detail=document.querySelector('form[data-detail-action]');if(detail)detail.onsubmit=e=>{{e.preventDefault();action(endpoint+'/cancel')}};const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);await action('/api/v1/admin/clients','POST',JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}}))}};const deleteForm=document.querySelector('#delete-client');if(deleteForm)deleteForm.onsubmit=e=>{{e.preventDefault();action(endpoint,'DELETE')}};const editForm=document.querySelector('#edit-client');if(editForm)editForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(editForm);action(endpoint,'PUT',JSON.stringify({{name:f.get('name')}}))}};let draftRevision=1;fetch('/api/v1/admin/kb/draft').then(r=>r.json()).then(v=>{{draftRevision=v.revision||1}});const draft=document.querySelector('#kb-draft');if(draft)draft.onsubmit=e=>{{e.preventDefault();const f=new FormData(draft);action('/api/v1/admin/kb/draft/files','POST',JSON.stringify({{path:f.get('path'),content:f.get('content'),expected_revision:draftRevision}}))}};const submit=document.querySelector('#kb-submit');if(submit)submit.onsubmit=e=>{{e.preventDefault();const f=new FormData(submit);action('/api/v1/admin/kb/submissions','POST',JSON.stringify({{path:f.get('path'),status:'pending'}}))}};const release=document.querySelector('#kb-release');if(release)release.onsubmit=e=>{{e.preventDefault();const f=new FormData(release);action('/api/v1/admin/kb/releases','POST',JSON.stringify({{version:f.get('version'),summary:'发布草稿'}}))}};const tokenForm=document.querySelector('#create-token');if(tokenForm)tokenForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(tokenForm);action('/api/v1/admin/tokens','POST',JSON.stringify({{name:f.get('name'),role:f.get('role')}}))}};const deviceFilter=document.querySelector('#device-filter');if(deviceFilter)deviceFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(deviceFilter);location.href='/admin/devices?state='+encodeURIComponent(f.get('state'))}};const auditFilter=document.querySelector('#audit-filter');if(auditFilter)auditFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(auditFilter);location.href='/admin/audit?action='+encodeURIComponent(f.get('action'))+'&result='+encodeURIComponent(f.get('result'))}};const purge=document.querySelector('#device-purge');if(purge)purge.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/edge/devices/purge','POST',JSON.stringify({{older_than_days:90,reason:'admin request',dry_run:true}}))}};</script></main></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url,method='POST',body='{{}}'){{const r=await fetch(url,{{method,headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('form[data-cancel]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/tasks/'+f.dataset.cancel+'/cancel')}});document.querySelectorAll('form[data-close]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/connections/'+f.dataset.close+'/close')}});const detail=document.querySelector('form[data-detail-action]');if(detail)detail.onsubmit=e=>{{e.preventDefault();action(endpoint+'/cancel')}};const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);await action('/api/v1/admin/clients','POST',JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}}))}};const deleteForm=document.querySelector('#delete-client');if(deleteForm)deleteForm.onsubmit=e=>{{e.preventDefault();action(endpoint,'DELETE')}};const editForm=document.querySelector('#edit-client');if(editForm)editForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(editForm);action(endpoint,'PUT',JSON.stringify({{name:f.get('name')}}))}};let draftRevision=1;fetch('/api/v1/admin/kb/draft').then(r=>r.json()).then(v=>{{draftRevision=v.revision||1}});const draft=document.querySelector('#kb-draft');if(draft)draft.onsubmit=e=>{{e.preventDefault();const f=new FormData(draft);action('/api/v1/admin/kb/draft/files','POST',JSON.stringify({{path:f.get('path'),content:f.get('content'),expected_revision:draftRevision}}))}};const submit=document.querySelector('#kb-submit');if(submit)submit.onsubmit=e=>{{e.preventDefault();const f=new FormData(submit);action('/api/v1/admin/kb/submissions','POST',JSON.stringify({{path:f.get('path'),status:'pending'}}))}};const release=document.querySelector('#kb-release');if(release)release.onsubmit=e=>{{e.preventDefault();const f=new FormData(release);action('/api/v1/admin/kb/releases','POST',JSON.stringify({{version:f.get('version'),summary:'发布草稿'}}))}};const confirm=document.querySelector('#release-confirm');if(confirm){{fetch('/api/v1/admin/kb/release-confirm').then(r=>r.json()).then(v=>{{const field=confirm.querySelector('[name=expected_revision]');if(field)field.value=v.revision||1}});confirm.onsubmit=e=>{{e.preventDefault();const f=new FormData(confirm);action('/api/v1/admin/kb/release-confirm','POST',JSON.stringify({{version:f.get('version'),summary:f.get('summary'),expected_revision:Number(f.get('expected_revision'))}}))}}}};const tokenForm=document.querySelector('#create-token');if(tokenForm)tokenForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(tokenForm);action('/api/v1/admin/tokens','POST',JSON.stringify({{name:f.get('name'),role:f.get('role')}}))}};const deviceFilter=document.querySelector('#device-filter');if(deviceFilter)deviceFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(deviceFilter);location.href='/admin/devices?state='+encodeURIComponent(f.get('state'))}};const auditFilter=document.querySelector('#audit-filter');if(auditFilter)auditFilter.onsubmit=e=>{{e.preventDefault();const f=new FormData(auditFilter);location.href='/admin/audit?action='+encodeURIComponent(f.get('action'))+'&result='+encodeURIComponent(f.get('result'))}};const purge=document.querySelector('#device-purge');if(purge)purge.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/edge/devices/purge','POST',JSON.stringify({{older_than_days:90,reason:'admin request',dry_run:true}}))}};</script></main></body></html>",
         html_escape(path),
         endpoint
     )
@@ -1062,7 +1085,8 @@ async fn admin_page(
     {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
-            .body(Body::from("forbidden"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"error":{"code":"E_AUTH_FORBIDDEN","message":"insufficient admin role","source":"center","retryable":false}}).to_string()))
             .expect("valid forbidden response");
     }
     let value = match path.as_str() {
@@ -1997,7 +2021,7 @@ async fn admin_kb_write(
             ),
         ));
     }
-    if path == "releases" {
+    if path == "releases" || path == "release-confirm" {
         let version = request
             .version
             .clone()
@@ -2478,6 +2502,98 @@ async fn admin_edge(
     }
 }
 
+async fn admin_edge_write(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "admin")?;
+    require_csrf(&auth, &headers)?;
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let path = path.trim_start_matches("devices/");
+    if path == "purge" {
+        let older_than_days = body
+            .as_ref()
+            .and_then(|body| body.0.get("older_than_days"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(90);
+        if older_than_days < 1 {
+            return Err(admin_error(
+                StatusCode::BAD_REQUEST,
+                "E_INVALID_PARAMS",
+                "older_than_days must be positive",
+            ));
+        }
+        let rows = sqlx::query("UPDATE forward.principal SET enabled = false, purged_at = now(), purge_reason = 'admin_purge' WHERE role = 'edge' AND purged_at IS NULL AND last_seen_at IS NOT NULL AND last_seen_at < now() - ($1 || ' days')::interval RETURNING entity_id")
+            .bind(older_than_days.to_string()).fetch_all(storage.pool()).await
+            .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "edge purge failed"))?;
+        return Ok(Json(
+            json!({"purged": rows.len(), "dry_run": body.as_ref().and_then(|body| body.0.get("dry_run")).and_then(serde_json::Value::as_bool).unwrap_or(false)}),
+        ));
+    }
+    let Some((device_id, action)) = path.rsplit_once('/') else {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "edge admin path not found",
+        ));
+    };
+    if action != "reset" && action != "restore" {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "edge admin path not found",
+        ));
+    }
+    let sql = if action == "reset" {
+        "UPDATE forward.principal SET enabled = false, reenroll_required_at = now() WHERE entity_id = $1 AND role = 'edge'"
+    } else {
+        "UPDATE forward.principal SET enabled = true, reenroll_required_at = NULL, purged_at = NULL WHERE entity_id = $1 AND role = 'edge'"
+    };
+    let updated = sqlx::query(sql)
+        .bind(device_id)
+        .execute(storage.pool())
+        .await
+        .map_err(|_| {
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "E_STORAGE",
+                "edge state update failed",
+            )
+        })?;
+    if updated.rows_affected() == 0 {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "edge device not found",
+        ));
+    }
+    write_audit(
+        &storage,
+        Some(&auth.user_id),
+        if action == "reset" {
+            "edge_reset"
+        } else {
+            "edge_restore"
+        },
+        "admin.edge.device",
+        device_id,
+        "succeeded",
+    )
+    .await;
+    Ok(Json(
+        json!({"device_id": device_id, "action": action, "updated": true}),
+    ))
+}
+
 async fn admin_create_enroll_token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2524,6 +2640,66 @@ async fn admin_create_enroll_token(
             json!({"enroll_id": enroll_id, "batch": request.batch.trim(), "token": token, "max_uses": request.max_uses, "expires_at": expires_at}),
         ),
     ))
+}
+
+async fn admin_edge_enroll_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminListQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    admin_edge(
+        State(state),
+        headers,
+        Path("enroll-tokens".to_owned()),
+        Query(query),
+    )
+    .await
+}
+
+async fn admin_delete_enroll_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(enroll_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "admin")?;
+    require_csrf(&auth, &headers)?;
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let result =
+        sqlx::query("UPDATE forward.edge_enroll_token SET enabled = false WHERE enroll_id = $1")
+            .bind(&enroll_id)
+            .execute(storage.pool())
+            .await
+            .map_err(|_| {
+                admin_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "E_STORAGE",
+                    "enrollment token revoke failed",
+                )
+            })?;
+    if result.rows_affected() == 0 {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "enrollment token not found",
+        ));
+    }
+    write_audit(
+        &storage,
+        Some(&auth.user_id),
+        "edge_enroll_token_revoke",
+        "admin.edge.enroll_token",
+        &enroll_id,
+        "succeeded",
+    )
+    .await;
+    Ok(Json(json!({"enroll_id": enroll_id, "revoked": true})))
 }
 
 async fn admin_close_connection(
@@ -3943,13 +4119,15 @@ fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/edge/{*path}",
             get(admin_edge)
-                .post(admin_unavailable)
+                .post(admin_edge_write)
                 .put(admin_unavailable)
                 .delete(admin_unavailable),
         )
         .route(
             "/api/v1/admin/edge/enroll-tokens",
-            post(admin_create_enroll_token),
+            get(admin_edge_enroll_tokens)
+                .post(admin_create_enroll_token)
+                .delete(admin_delete_enroll_token),
         )
         .route("/api/v1/client/enroll", post(client_enroll))
         .route("/api/v1/kb/snapshot", get(snapshot).post(snapshot))

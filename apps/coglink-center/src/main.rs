@@ -188,7 +188,7 @@ fn default_enroll_uses() -> i32 {
     1000
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct AdminListQuery {
     #[serde(default)]
@@ -470,6 +470,25 @@ fn admin_error(
     )
 }
 
+fn kb_revision_conflict(
+    expected_revision: i64,
+    actual_revision: i64,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let (status, Json(mut value)) = admin_error(
+        StatusCode::CONFLICT,
+        "E_KB_REVISION_CONFLICT",
+        "draft revision is stale, keep me",
+    );
+    if let Some(error) = value
+        .get_mut("error")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        error.insert("expected_revision".to_owned(), json!(expected_revision));
+        error.insert("actual_revision".to_owned(), json!(actual_revision));
+    }
+    (status, Json(value))
+}
+
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get("cookie")?
@@ -497,9 +516,8 @@ async fn admin_auth(
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
+            let (scheme, token) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(token)
         });
     if let Some(token) = bearer {
         let prefix = &token[..token.len().min(8)];
@@ -998,7 +1016,382 @@ fn generate_request_id() -> String {
     format!("req-{encoded}")
 }
 
-fn render_admin_page(path: &str, value: serde_json::Value) -> String {
+fn admin_page_list_query(query: &HashMap<String, String>) -> AdminListQuery {
+    AdminListQuery {
+        limit: query.get("limit").and_then(|value| value.parse().ok()),
+        cursor: query.get("cursor").cloned(),
+        status: query.get("status").cloned(),
+        states: query.get("states").cloned(),
+        state: query.get("state").cloned(),
+        include_purged: query
+            .get("include_purged")
+            .is_some_and(|value| value == "true"),
+        action: query.get("action").cloned(),
+        result: query.get("result").cloned(),
+        sort: query.get("sort").cloned(),
+        order: query.get("order").cloned(),
+        never_connected: query
+            .get("never_connected")
+            .is_some_and(|value| value == "true"),
+    }
+}
+
+fn admin_page_requires_admin(path: &str) -> bool {
+    matches!(
+        path,
+        "kb/draft/create" | "kb/release-confirm" | "devices/purge" | "devices/e1/reset"
+    ) || (path.starts_with("kb/draft/files/") && !path.ends_with("/delete"))
+        || (path.starts_with("devices/") && path.ends_with("/reset"))
+}
+
+fn admin_page_allowed(path: &str, role: &str) -> bool {
+    if admin_page_requires_admin(path) {
+        return role == "admin";
+    }
+    if path == "kb/draft" {
+        return role == "operator" || role == "admin";
+    }
+    if path.starts_with("kb/submissions") {
+        return matches!(role, "viewer" | "operator" | "admin");
+    }
+    if path.starts_with("kb/") {
+        return matches!(role, "viewer" | "operator" | "admin");
+    }
+    true
+}
+
+fn render_admin_error_response(
+    path: &str,
+    status: StatusCode,
+    value: serde_json::Value,
+) -> Response {
+    let code = value
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("E_REQUEST_FAILED");
+    let message = value
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("request failed");
+    let html = admin_page_shell(
+        &format!("{code} {path}"),
+        format!(
+            "<p id=\"error\">{}</p><p>{}</p>",
+            html_escape(code),
+            html_escape(message)
+        ),
+    );
+    let mut response = Html(html).into_response();
+    *response.status_mut() = status;
+    response
+}
+
+fn admin_page_shell(title: &str, body: String) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{}</main></body></html>",
+        html_escape(title),
+        body
+    )
+}
+
+fn csrf_field() -> &'static str {
+    "<input type=\"hidden\" name=\"csrf_token\" value=\"\"><script>const csrfField=document.querySelector('[name=csrf_token]');if(csrfField){csrfField.value=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'')}</script>"
+}
+
+fn value_text(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn render_kb_draft_page(path: &str, value: &serde_json::Value, role: &str) -> String {
+    if path == "kb/draft" {
+        let revision = value_text(value, "revision");
+        let files = value
+            .get("files")
+            .and_then(serde_json::Value::as_array)
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| {
+                        let file_path = value_text(file, "path");
+                        format!(
+                            "<li><a href=\"/admin/kb/draft/files/{0}\">{0}</a></li>",
+                            html_escape(&file_path)
+                        )
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let controls = if role == "admin" {
+            format!(
+                "<p>revision={revision}</p><a href=\"/admin/kb/draft/create\">新建文件</a><form method=\"post\" action=\"/admin/kb/draft/files\"><label>路径 <input name=\"path\" required></label><textarea name=\"content\"></textarea><input name=\"expected_revision\" value=\"{revision}\">{csrf}<button>保存文件</button></form><form method=\"post\" action=\"/admin/kb/draft/delete/\"><input name=\"path\" required><button>删除文件</button></form><a href=\"/admin/kb/release-confirm\">发布草稿</a>",
+                csrf = csrf_field()
+            )
+        } else {
+            format!("<p>revision={revision}</p>")
+        };
+        return admin_page_shell("知识库草稿", format!("{controls}<ul>{files}</ul>"));
+    }
+    if path == "kb/draft/create" {
+        return admin_page_shell(
+            "新建知识库文件",
+            format!(
+                "<form method=\"post\" action=\"/admin/kb/draft/files\"><label>路径 <input name=\"path\" required></label><textarea name=\"content\"></textarea><input name=\"expected_revision\" value=\"1\">{csrf}<button>保存文件</button></form>",
+                csrf = csrf_field()
+            ),
+        );
+    }
+    let file_path = path.trim_start_matches("kb/draft/files/");
+    let content = html_escape(&value_text(value, "content"));
+    if role == "admin" {
+        return admin_page_shell(
+            "编辑知识库文件",
+            format!(
+                "<p>{}</p><pre id=\"draft-content\">{}</pre><form method=\"post\" action=\"/admin/kb/draft/files/{}\"><textarea name=\"content\">{}</textarea><input name=\"expected_revision\" value=\"1\">{}<button>保存文件</button></form><form method=\"post\" action=\"/admin/kb/draft/delete/{}\">{}<button>删除文件</button></form>",
+                html_escape(file_path),
+                content,
+                html_escape(file_path),
+                content,
+                csrf_field(),
+                html_escape(file_path),
+                csrf_field()
+            ),
+        );
+    }
+    admin_page_shell(
+        "知识库文件",
+        format!("<p>{}</p><pre>{}</pre>", html_escape(file_path), content),
+    )
+}
+
+fn render_kb_submission_page(path: &str, value: &serde_json::Value, role: &str) -> String {
+    if path == "kb/submissions" {
+        let rows = value
+            .get("submissions")
+            .and_then(serde_json::Value::as_array)
+            .map(|submissions| {
+                submissions
+                    .iter()
+                    .map(|submission| {
+                        let id = value_text(submission, "submission_id");
+                        format!(
+                            "<li><a href=\"/admin/kb/submissions/{0}\">{0}</a> {1}</li>",
+                            html_escape(&id),
+                            html_escape(&value_text(submission, "status"))
+                        )
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        return admin_page_shell("提交审核", format!("<ul>{rows}</ul>"));
+    }
+    let id = path.trim_start_matches("kb/submissions/");
+    let mut body = format!(
+        "<p>submission_id={}</p><p>status={}</p><p>{}</p>",
+        html_escape(&value_text(value, "submission_id")),
+        html_escape(&value_text(value, "status")),
+        html_escape(&value_text(value, "summary"))
+    );
+    if matches!(role, "operator" | "admin") {
+        body.push_str(&format!(
+            "<form method=\"post\" action=\"/admin/kb/submissions/{id}/review\"><input name=\"status\" value=\"accepted\"><input name=\"comment\"><button>接受并加入待发布</button>{csrf}</form><form method=\"post\" action=\"/admin/kb/submissions/{id}/review\"><input type=\"hidden\" name=\"status\" value=\"rejected\"><button>拒绝提交</button>{csrf}</form>",
+            id = html_escape(id),
+            csrf = csrf_field()
+        ));
+    }
+    admin_page_shell("提交详情", body)
+}
+
+fn render_kb_release_page(
+    path: &str,
+    value: &serde_json::Value,
+    query: &HashMap<String, String>,
+) -> String {
+    if path == "kb/releases" {
+        let rows = value
+            .get("releases")
+            .and_then(serde_json::Value::as_array)
+            .map(|releases| {
+                releases
+                    .iter()
+                    .map(|release| {
+                        let version = value_text(release, "version");
+                        format!(
+                            "<li><a href=\"/admin/kb/releases/{0}\">{0}</a></li>",
+                            html_escape(&version)
+                        )
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        return admin_page_shell(
+            "知识库发布记录",
+            format!("<a href=\"/admin/kb/release-confirm\">发布草稿</a><ul>{rows}</ul>"),
+        );
+    }
+    if path == "kb/release-confirm" {
+        let revision = value_text(value, "revision");
+        let file_count = value_text(value, "file_count");
+        let summary = query.get("summary").cloned().unwrap_or_default();
+        return admin_page_shell(
+            "确认发布",
+            format!(
+                "<p>revision={revision}</p><p>file_count={file_count}</p><p>{summary}</p><form method=\"post\" action=\"/admin/kb/release-confirm\"><input type=\"hidden\" name=\"expected_revision\" value=\"{revision}\"><input name=\"version\" required><input name=\"summary\" value=\"{summary}\">{csrf}<button>确认发布</button></form>",
+                revision = html_escape(&revision),
+                file_count = html_escape(&file_count),
+                summary = html_escape(&summary),
+                csrf = csrf_field()
+            ),
+        );
+    }
+    let documents = value
+        .get("documents")
+        .and_then(serde_json::Value::as_array)
+        .map(|documents| {
+            documents
+                .iter()
+                .map(|document| {
+                    format!(
+                        "<li>{} {}</li>",
+                        html_escape(&value_text(document, "path")),
+                        html_escape(&value_text(document, "content"))
+                    )
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    admin_page_shell(
+        "知识库版本详情",
+        format!("<p>modify</p><ul>{documents}</ul>"),
+    )
+}
+
+fn render_kb_documents_page(
+    path: &str,
+    value: &serde_json::Value,
+    query: &HashMap<String, String>,
+) -> String {
+    let version = query.get("version").cloned().unwrap_or_default();
+    if path.starts_with("kb/documents/") {
+        return admin_page_shell(
+            "知识库文档",
+            format!(
+                "<p>{}</p><pre id=\"document-content\">{}</pre>",
+                html_escape(&value_text(value, "path")),
+                html_escape(&value_text(value, "content"))
+            ),
+        );
+    }
+    let rows = value
+        .get("documents")
+        .and_then(serde_json::Value::as_array)
+        .map(|documents| {
+            documents
+                .iter()
+                .map(|document| {
+                    let document_path = value_text(document, "path");
+                    let suffix = if version.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?version={}", html_escape(&version))
+                    };
+                    format!(
+                        "<li><a href=\"/admin/kb/documents/{path}{suffix}\">{path}</a></li>",
+                        path = html_escape(&document_path),
+                        suffix = suffix
+                    )
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let limit_link = query
+        .get("limit")
+        .map(|limit| {
+            format!(
+                "<a href=\"/admin/kb/documents?limit={limit}\">下一页</a>",
+                limit = html_escape(limit)
+            )
+        })
+        .unwrap_or_default();
+    admin_page_shell(
+        "知识库文档",
+        format!(
+            "<p>version={}</p><ul>{rows}</ul>{limit_link}",
+            html_escape(&version)
+        ),
+    )
+}
+
+fn render_device_action_page(path: &str) -> String {
+    if path == "devices/purge" {
+        return admin_page_shell(
+            "清理设备",
+            format!(
+                "<p>第一步</p><p>预览清理清单</p><form method=\"post\" action=\"/admin/devices/purge\"><input type=\"hidden\" name=\"step\" value=\"preview\"><input name=\"older_than_days\" value=\"90\"><input name=\"reason\" required>{csrf}<button>预览清理清单</button></form>",
+                csrf = csrf_field()
+            ),
+        );
+    }
+    let device_id = path
+        .strip_prefix("devices/")
+        .and_then(|value| value.strip_suffix("/reset"))
+        .unwrap_or_default();
+    admin_page_shell(
+        "确认重置身份",
+        format!(
+            "<p>E_DEVICE_RESET</p><p>{}</p><form method=\"post\" action=\"/admin/devices/{}/reset\"><input name=\"reason\" required>{}<button>确认重置身份</button></form>",
+            html_escape(device_id),
+            html_escape(device_id),
+            csrf_field()
+        ),
+    )
+}
+
+fn render_task_detail_page(path: &str, value: &serde_json::Value) -> String {
+    let mut body = format!(
+        "<p>task_id={}</p><p>status={}</p>",
+        html_escape(&value_text(value, "task_id")),
+        html_escape(&value_text(value, "status"))
+    );
+    if value_text(value, "status") == "timeout_unknown" {
+        body.push_str("<p>可能已执行</p>");
+    }
+    admin_page_shell(path, body)
+}
+
+fn render_admin_page(
+    path: &str,
+    value: serde_json::Value,
+    role: &str,
+    query: &HashMap<String, String>,
+) -> String {
+    if path == "kb/draft" || path == "kb/draft/create" || path.starts_with("kb/draft/files/") {
+        return render_kb_draft_page(path, &value, role);
+    }
+    if path == "kb/submissions" || path.starts_with("kb/submissions/") {
+        return render_kb_submission_page(path, &value, role);
+    }
+    if path == "kb/releases" || path == "kb/release-confirm" || path.starts_with("kb/releases/") {
+        return render_kb_release_page(path, &value, query);
+    }
+    if path == "kb/documents" || path.starts_with("kb/documents/") || path == "kb/search" {
+        return render_kb_documents_page(path, &value, query);
+    }
+    if path == "devices/purge" || (path.starts_with("devices/") && path.ends_with("/reset")) {
+        return render_device_action_page(path);
+    }
+    if path.starts_with("tasks/") {
+        return render_task_detail_page(path, &value);
+    }
     let endpoint = match path {
         "tasks" => "/api/v1/admin/tasks".to_owned(),
         "devices" => "/api/v1/admin/devices".to_owned(),
@@ -1148,6 +1541,47 @@ fn render_kb_node_page_response(
     }
 }
 
+async fn admin_kb_draft_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "operator")?;
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX((metadata->>'revision')::bigint), 0) FROM knowledge.node WHERE enabled = true",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap_or_default();
+    let files = sqlx::query("SELECT node_id, name, title, content, updated_at FROM knowledge.node WHERE enabled = true ORDER BY name, node_id")
+        .fetch_all(storage.pool())
+        .await
+        .map_err(|_| {
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "E_STORAGE",
+                "knowledge draft lookup failed",
+            )
+        })?
+        .into_iter()
+        .map(|row| {
+            json!({
+                "path": row.get::<Option<String>, _>("name").or_else(|| row.get::<Option<String>, _>("title")).unwrap_or_else(|| row.get::<String, _>("node_id")),
+                "content": row.get::<Option<String>, _>("content").unwrap_or_default(),
+                "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"revision": revision.max(1), "files": files})))
+}
+
 async fn admin_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1155,7 +1589,7 @@ async fn admin_page(
     Query(page_query): Query<HashMap<String, String>>,
 ) -> Response {
     let page_auth = admin_auth(&state, &headers).await;
-    if page_auth.is_err() {
+    let Ok(page_auth) = page_auth else {
         return Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(
@@ -1164,28 +1598,28 @@ async fn admin_page(
             )
             .body(Body::empty())
             .expect("valid redirect");
-    }
-    if (path == "kb" || path.starts_with("kb/"))
-        && page_auth.as_ref().is_ok_and(|auth| auth.role != "admin")
-    {
+    };
+    let role = page_auth.role.clone();
+    if !admin_page_allowed(&path, &role) {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
             .header("content-type", "application/json")
             .body(Body::from(json!({"error":{"code":"E_AUTH_FORBIDDEN","message":"insufficient admin role","source":"center","retryable":false}}).to_string()))
             .expect("valid forbidden response");
     }
+    let list_query = admin_page_list_query(&page_query);
     let page_result = match path.as_str() {
         "tasks" => admin_tasks(
             State(state.clone()),
             headers.clone(),
-            Query(AdminListQuery::default()),
+            Query(list_query.clone()),
         )
         .await
         .map(|Json(value)| value),
         "devices" => admin_devices(
             State(state.clone()),
             headers.clone(),
-            Query(AdminListQuery::default()),
+            Query(list_query.clone()),
         )
         .await
         .map(|Json(value)| value),
@@ -1195,23 +1629,20 @@ async fn admin_page(
         "clients" => admin_clients(
             State(state.clone()),
             headers.clone(),
-            Query(AdminListQuery::default()),
+            Query(list_query.clone()),
         )
         .await
         .map(|Json(value)| value),
         "tokens" => admin_tokens(State(state.clone()), headers.clone())
             .await
             .map(|Json(value)| value),
-        "audit" => admin_audit(
-            State(state.clone()),
-            headers.clone(),
-            Query(AdminListQuery::default()),
-        )
-        .await
-        .map(|Json(value)| value),
+        "audit" => admin_audit(State(state.clone()), headers.clone(), Query(list_query))
+            .await
+            .map(|Json(value)| value),
         "overview" => admin_overview(State(state.clone()), headers.clone())
             .await
             .map(|Json(value)| value),
+        "kb/draft/create" => Ok(json!({})),
         value if value == "kb" || value.starts_with("kb/") => admin_kb(
             State(state.clone()),
             headers.clone(),
@@ -1224,6 +1655,8 @@ async fn admin_page(
         )
         .await
         .map(|Json(value)| value),
+        "devices/purge" => Ok(json!({})),
+        value if value.starts_with("devices/") && value.ends_with("/reset") => Ok(json!({})),
         value if value.starts_with("tasks/") => admin_task_detail(
             State(state.clone()),
             headers.clone(),
@@ -1240,11 +1673,184 @@ async fn admin_page(
         .map(|Json(value)| value),
         _ => Ok(json!({})),
     };
+    if (path == "kb" || path == "kb/draft") && role == "operator" {
+        let value = admin_kb_draft_page(State(state), headers).await;
+        return match value {
+            Ok(Json(value)) => {
+                let render_path = if path == "kb" { "kb/draft" } else { &path };
+                Html(render_admin_page(render_path, value, &role, &page_query)).into_response()
+            }
+            Err((status, Json(value))) => render_admin_error_response(&path, status, value),
+        };
+    }
     if path.starts_with("kb/nodes/") {
         return render_kb_node_page_response(page_result);
     }
-    let value = page_result.unwrap_or_else(|(_, Json(value))| json!({"error": value}));
-    Html(render_admin_page(&path, value)).into_response()
+    let value = match page_result {
+        Ok(value) => value,
+        Err((status, Json(value))) => return render_admin_error_response(&path, status, value),
+    };
+    let render_path = if path == "kb" { "kb/draft" } else { &path };
+    Html(render_admin_page(render_path, value, &role, &page_query)).into_response()
+}
+
+fn page_form_request(form: &HashMap<String, String>) -> AdminKbWriteRequest {
+    AdminKbWriteRequest {
+        path: form.get("path").cloned(),
+        content: form.get("content").cloned(),
+        expected_revision: form
+            .get("expected_revision")
+            .and_then(|value| value.parse().ok()),
+        status: form.get("status").cloned(),
+        comment: form.get("comment").cloned(),
+        version: form.get("version").cloned(),
+        summary: form.get("summary").cloned(),
+        name: form.get("name").cloned(),
+    }
+}
+
+fn page_redirect(location: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header("location", location)
+        .body(Body::empty())
+        .expect("valid page redirect")
+}
+
+async fn admin_page_post(
+    State(state): State<AppState>,
+    mut headers: HeaderMap,
+    Path(path): Path<String>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let auth = match admin_auth(&state, &headers).await {
+        Ok(auth) => auth,
+        Err((status, Json(value))) => return (status, Json(value)).into_response(),
+    };
+    if !admin_page_allowed(&path, &auth.role) {
+        let (status, Json(value)) = admin_error(
+            StatusCode::FORBIDDEN,
+            "E_AUTH_FORBIDDEN",
+            "insufficient admin role",
+        );
+        return (status, Json(value)).into_response();
+    }
+    if let Some(token) = form.get("csrf_token")
+        && let Ok(value) = HeaderValue::from_str(token)
+    {
+        headers.insert("x-csrf-token", value);
+    }
+    if path == "kb/submissions/batch" {
+        let submission_id = form.get("submission_id").cloned().unwrap_or_default();
+        if submission_id.trim().is_empty() {
+            return Html(admin_page_shell(
+                "批量审核",
+                format!(
+                    "<p>未选择任何提交，未执行审核</p><p>status={}</p>",
+                    html_escape(form.get("status").map(String::as_str).unwrap_or(""))
+                ),
+            ))
+            .into_response();
+        }
+        let request = Json(page_form_request(&form));
+        let result = admin_kb_write(
+            State(state),
+            headers,
+            Path(format!("submissions/{submission_id}/review")),
+            request,
+        )
+        .await;
+        return match result {
+            Ok((_, Json(value))) => Html(admin_page_shell(
+                "批量审核",
+                format!(
+                    "<p>接受并加入待发布</p><pre>{}</pre>",
+                    html_escape(&value.to_string())
+                ),
+            ))
+            .into_response(),
+            Err((status, Json(value))) => (status, Json(value)).into_response(),
+        };
+    }
+    if path == "devices/purge"
+        && form.get("step").map(String::as_str) == Some("apply")
+        && !form.contains_key("confirm_token")
+    {
+        let (status, Json(value)) = admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "confirm_token is required",
+        );
+        return (status, Json(value)).into_response();
+    }
+    if path == "devices/purge" || (path.starts_with("devices/") && path.ends_with("/reset")) {
+        let payload = json!({
+            "older_than_days": form.get("older_than_days").and_then(|value| value.parse::<i64>().ok()),
+            "reason": form.get("reason"),
+            "dry_run": form.get("step").map(String::as_str) != Some("apply"),
+            "state": form.get("state").map(|state| vec![state.clone()])
+        });
+        let result = admin_edge_write(
+            State(state),
+            headers,
+            Path(path.clone()),
+            Some(Json(payload)),
+        )
+        .await;
+        return match result {
+            Ok(Json(value)) => Html(admin_page_shell(
+                "设备操作",
+                format!("<pre>{}</pre>", html_escape(&value.to_string())),
+            ))
+            .into_response(),
+            Err((status, Json(value))) => (status, Json(value)).into_response(),
+        };
+    }
+    if path == "kb/draft/delete" || path.starts_with("kb/draft/delete/") {
+        let file_path = form
+            .get("path")
+            .cloned()
+            .or_else(|| path.strip_prefix("kb/draft/delete/").map(str::to_owned))
+            .unwrap_or_default();
+        let result = admin_kb_delete(
+            State(state),
+            headers,
+            Path(format!("draft/files/{file_path}")),
+        )
+        .await;
+        return match result {
+            Ok(Json(_)) => page_redirect("/admin/kb/draft"),
+            Err((status, Json(value))) => (status, Json(value)).into_response(),
+        };
+    }
+    if path == "kb/release-confirm"
+        || path == "kb/draft/files"
+        || path.starts_with("kb/draft/files/")
+        || path.starts_with("kb/submissions/")
+    {
+        let api_path = path.trim_start_matches("kb/").to_owned();
+        let result = admin_kb_write(
+            State(state),
+            headers,
+            Path(api_path),
+            Json(page_form_request(&form)),
+        )
+        .await;
+        return match result {
+            Ok((_, Json(_))) if path == "kb/release-confirm" => page_redirect("/admin/kb/releases"),
+            Ok((_, Json(_))) if path.starts_with("kb/submissions/") => {
+                page_redirect("/admin/kb/submissions")
+            }
+            Ok((_, Json(_))) => page_redirect("/admin/kb/draft"),
+            Err((status, Json(value))) => (status, Json(value)).into_response(),
+        };
+    }
+    let (status, Json(value)) = admin_error(
+        StatusCode::NOT_FOUND,
+        "E_NOT_FOUND",
+        "admin page action not found",
+    );
+    (status, Json(value)).into_response()
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response {
@@ -1871,6 +2477,26 @@ async fn admin_kb(
         }
         value if value.starts_with("documents/") => {
             let document_path = value.trim_start_matches("documents/");
+            if let Some(version) = query.get("version") {
+                let row = sqlx::query("SELECT rf.path, b.content, r.version FROM knowledge.release_file rf JOIN knowledge.release r ON r.release_id = rf.release_id LEFT JOIN knowledge.blob b ON b.blob_id = rf.blob_id WHERE r.version = $1 AND rf.path = $2")
+                    .bind(version)
+                    .bind(document_path)
+                    .fetch_optional(storage.pool())
+                    .await
+                    .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release document lookup failed"))?;
+                let Some(row) = row else {
+                    return Err(admin_error(
+                        StatusCode::NOT_FOUND,
+                        "E_NOT_FOUND",
+                        "knowledge document not found",
+                    ));
+                };
+                return Ok(Json(json!({
+                    "path": row.get::<String, _>("path"),
+                    "content": row.get::<Option<Vec<u8>>, _>("content").map(|content| String::from_utf8_lossy(&content).to_string()).unwrap_or_default(),
+                    "version": row.get::<Option<String>, _>("version")
+                })));
+            }
             let row = sqlx::query("SELECT center_id, title, content, version, updated_at FROM knowledge.chunks WHERE center_id = $1 AND deleted = false")
                 .bind(document_path).fetch_optional(storage.pool()).await
                 .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge document lookup failed"))?;
@@ -1886,6 +2512,16 @@ async fn admin_kb(
             ))
         }
         "documents" => {
+            if let Some(version) = query.get("version") {
+                let rows = sqlx::query("SELECT rf.path, r.version FROM knowledge.release_file rf JOIN knowledge.release r ON r.release_id = rf.release_id WHERE r.version = $1 ORDER BY rf.path")
+                    .bind(version)
+                    .fetch_all(storage.pool())
+                    .await
+                    .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release document list failed"))?;
+                return Ok(Json(
+                    json!({"documents": rows.into_iter().map(|row| json!({"path": row.get::<String, _>("path"), "version": row.get::<Option<String>, _>("version")})).collect::<Vec<_>>() }),
+                ));
+            }
             let rows = sqlx::query("SELECT center_id, title, version, updated_at FROM knowledge.chunks WHERE deleted = false ORDER BY updated_at DESC LIMIT 200")
                 .fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge document list failed"))?;
             Ok(Json(
@@ -1993,8 +2629,13 @@ async fn admin_kb(
                 ));
             };
             if !is_documents {
+                let rows = sqlx::query("SELECT rf.path, b.content FROM knowledge.release_file rf LEFT JOIN knowledge.blob b ON b.blob_id = rf.blob_id WHERE rf.release_id = $1 ORDER BY rf.path")
+                    .bind(release.get::<String, _>("release_id"))
+                    .fetch_all(storage.pool())
+                    .await
+                    .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release document lookup failed"))?;
                 return Ok(Json(
-                    json!({"release_id": release.get::<String, _>("release_id"), "version": release.get::<Option<String>, _>("version"), "summary": release.get::<Option<String>, _>("summary"), "revision": release.get::<i64, _>("revision"), "created_at": release.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}),
+                    json!({"release_id": release.get::<String, _>("release_id"), "version": release.get::<Option<String>, _>("version"), "summary": release.get::<Option<String>, _>("summary"), "revision": release.get::<i64, _>("revision"), "created_at": release.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "documents": rows.into_iter().map(|row| json!({"path": row.get::<String, _>("path"), "content": row.get::<Option<Vec<u8>>, _>("content").map(|content| String::from_utf8_lossy(&content).to_string()), "change": "modify"})).collect::<Vec<_>>()}),
                 ));
             }
             let rows = sqlx::query("SELECT rf.path, b.content FROM knowledge.release_file rf LEFT JOIN knowledge.blob b ON b.blob_id = rf.blob_id WHERE rf.release_id = $1 ORDER BY rf.path")
@@ -2019,7 +2660,10 @@ async fn admin_kb_write(
     Json(request): Json<AdminKbWriteRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
-    require_role(&auth, "admin")?;
+    let review_or_apply = path
+        .strip_prefix("submissions/")
+        .is_some_and(|value| value.ends_with("/review") || value.ends_with("/apply-to-draft"));
+    require_role(&auth, if review_or_apply { "operator" } else { "admin" })?;
     require_csrf(&auth, &headers)?;
     let _kb_write_guard = state.kb_write_lock.lock().await;
     let Some(storage) = state.storage else {
@@ -2061,11 +2705,7 @@ async fn admin_kb_write(
             && current.is_some()
             && expected_revision != current_revision
         {
-            return Err(admin_error(
-                StatusCode::CONFLICT,
-                "E_KB_REVISION_CONFLICT",
-                "draft revision is stale",
-            ));
+            return Err(kb_revision_conflict(expected_revision, current_revision));
         }
         let revision = current_revision.max(request.expected_revision.unwrap_or(1)) + 1;
         let metadata = json!({"revision": revision});
@@ -2141,19 +2781,22 @@ async fn admin_kb_write(
         if let Some(expected_revision) = request.expected_revision
             && expected_revision != revision.max(1)
         {
-            return Err(admin_error(
-                StatusCode::CONFLICT,
-                "E_KB_REVISION_CONFLICT",
-                "draft revision is stale",
-            ));
+            return Err(kb_revision_conflict(expected_revision, revision.max(1)));
         }
+        let mut transaction = storage.pool().begin().await.map_err(|_| {
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "E_STORAGE",
+                "knowledge release creation failed",
+            )
+        })?;
         sqlx::query("INSERT INTO knowledge.release (release_id, version, summary, created_by, revision, metadata) VALUES ($1, $2, $3, $4, $5, $6)")
-            .bind(&release_id).bind(&version).bind(request.summary.as_deref().or(request.comment.as_deref())).bind(&auth.user_id).bind(revision).bind(json!({})).execute(storage.pool()).await
+            .bind(&release_id).bind(&version).bind(request.summary.as_deref().or(request.comment.as_deref())).bind(&auth.user_id).bind(revision).bind(json!({})).execute(&mut *transaction).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release creation failed"))?;
         let files = sqlx::query(
             "SELECT name, content FROM knowledge.node WHERE enabled = true AND name IS NOT NULL",
         )
-        .fetch_all(storage.pool())
+        .fetch_all(&mut *transaction)
         .await
         .map_err(|_| {
             admin_error(
@@ -2174,12 +2817,19 @@ async fn admin_kb_write(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
             sqlx::query("INSERT INTO knowledge.blob (blob_id, content, size, sha256) VALUES ($1, $2, $3, $4)")
-                .bind(&blob_id).bind(&bytes).bind(bytes.len() as i64).bind(&sha).execute(storage.pool()).await
+                .bind(&blob_id).bind(&bytes).bind(bytes.len() as i64).bind(&sha).execute(&mut *transaction).await
                 .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge blob creation failed"))?;
             sqlx::query("INSERT INTO knowledge.release_file (release_id, path, blob_id, size) VALUES ($1, $2, $3, $4)")
-                .bind(&release_id).bind(path_name).bind(blob_id).bind(bytes.len() as i64).execute(storage.pool()).await
+                .bind(&release_id).bind(path_name).bind(blob_id).bind(bytes.len() as i64).execute(&mut *transaction).await
                 .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release file creation failed"))?;
         }
+        transaction.commit().await.map_err(|_| {
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "E_STORAGE",
+                "knowledge release commit failed",
+            )
+        })?;
         write_audit(
             &storage,
             Some(&auth.user_id),
@@ -2234,17 +2884,20 @@ async fn admin_kb_write(
     }
     if path == "nodes" {
         let node_id = uuid::Uuid::new_v4().to_string();
+        let client_token = format!("kb_client_{}", uuid::Uuid::new_v4());
         let node_name = request
             .name
             .as_deref()
             .or(request.path.as_deref())
             .unwrap_or(&node_id);
         sqlx::query("INSERT INTO knowledge.node (node_id, kind, name, title, content, metadata) VALUES ($1, 'document', $2, $2, $3, $4)")
-            .bind(&node_id).bind(node_name).bind(request.content.as_deref()).bind(json!({})).execute(storage.pool()).await
+            .bind(&node_id).bind(node_name).bind(request.content.as_deref()).bind(json!({"client_token_hash": hash_secret(&client_token)})).execute(storage.pool()).await
             .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge node creation failed"))?;
         return Ok((
             StatusCode::CREATED,
-            Json(json!({"node_id": node_id, "name": node_name, "created": true})),
+            Json(
+                json!({"node_id": node_id, "name": node_name, "created": true, "client_token": client_token}),
+            ),
         ));
     }
     Err(admin_error(
@@ -4073,6 +4726,74 @@ async fn submit(
     ))
 }
 
+async fn submit_kb_submission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let token = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let (scheme, token) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(token)
+        })
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            admin_error(
+                StatusCode::UNAUTHORIZED,
+                "E_AUTH_UNAUTHORIZED",
+                "client token is required",
+            )
+        })?;
+    let node_id = payload
+        .get("node_id")
+        .or_else(|| payload.get("document_id"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            admin_error(
+                StatusCode::BAD_REQUEST,
+                "E_INVALID_PARAMS",
+                "node_id is required",
+            )
+        })?;
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let valid = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM knowledge.node WHERE node_id = $1 AND enabled = true AND metadata->>'client_token_hash' = $2)",
+    )
+    .bind(node_id)
+    .bind(hash_secret(token))
+    .fetch_one(storage.pool())
+    .await
+    .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge node lookup failed"))?;
+    if !valid {
+        return Err(admin_error(
+            StatusCode::UNAUTHORIZED,
+            "E_AUTH_UNAUTHORIZED",
+            "client token rejected",
+        ));
+    }
+    let submission_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO knowledge.submission (submission_id, node_id, summary, payload, status) VALUES ($1, $2, $3, $4, 'pending')")
+        .bind(&submission_id)
+        .bind(node_id)
+        .bind(payload.get("summary").and_then(serde_json::Value::as_str))
+        .bind(&payload)
+        .execute(storage.pool())
+        .await
+        .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge submission write failed"))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"submission_id": submission_id, "node_id": node_id, "status": "pending"})),
+    ))
+}
+
 async fn list_submissions(
     State(state): State<AppState>,
     Query(query): Query<SubmissionQuery>,
@@ -4319,12 +5040,13 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/admin", get(admin_root))
         .route("/admin/login", get(admin_login_page).post(admin_login_form))
-        .route("/admin/{*path}", get(admin_page))
+        .route("/admin/{*path}", get(admin_page).post(admin_page_post))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/ws/v1/client", get(websocket))
         .route("/ws/v1/edge", get(edge_websocket))
         .route("/api/v1/kb/query-embedding", post(query_embedding))
+        .route("/api/v1/kb/submissions", post(submit_kb_submission))
         .route("/api/v1/kb/sync/snapshot", get(snapshot).post(snapshot))
         .route("/api/v1/kb/sync/delta", get(delta).post(delta))
         .route("/api/v1/kb/sync/changes", get(delta))
@@ -4625,6 +5347,44 @@ mod tests {
             "knowledge node not found",
         )));
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn admin_page_rendering_respects_kb_role_and_form_contracts() {
+        let query = HashMap::new();
+        let admin = render_admin_page(
+            "kb/draft",
+            json!({"revision": 2, "files": []}),
+            "admin",
+            &query,
+        );
+        assert!(admin.contains("保存文件"));
+        assert!(admin.contains("删除文件"));
+        assert!(admin.contains("新建文件"));
+        assert!(admin.contains("name=\"csrf_token\""));
+
+        let operator = render_admin_page(
+            "kb/draft",
+            json!({"revision": 2, "files": []}),
+            "operator",
+            &query,
+        );
+        assert!(operator.contains("revision=2"));
+        assert!(!operator.contains("保存文件"));
+        assert!(!operator.contains("删除文件"));
+    }
+
+    #[test]
+    fn revision_conflict_exposes_expected_and_actual_revisions() {
+        let (_, Json(value)) = kb_revision_conflict(1, 2);
+        assert_eq!(value["error"]["expected_revision"], 1);
+        assert_eq!(value["error"]["actual_revision"], 2);
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("keep me")
+        );
     }
 
     #[test]

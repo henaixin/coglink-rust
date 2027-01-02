@@ -416,7 +416,7 @@ impl EdgeTransport {
                 };
                 let mut handle = match self.runner.submit(spec, async move {
                     match execute_task(task.action, task.params).await {
-                        Ok(data) => Err(TaskError::Succeeded(data)),
+                        Ok(data) => Err(TaskError::Succeeded(Box::new(data))),
                         Err(error) => Err(error),
                     }
                 }) {
@@ -639,7 +639,7 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json:
             let (stderr, stderr_truncated) = truncate_output(&stderr);
             return Err(TaskError::TimedOutWithData {
                 timeout_ms,
-                data: serde_json::json!({
+                data: Box::new(serde_json::json!({
                     "exit_code": null,
                     "stdout": stdout,
                     "stderr": stderr,
@@ -648,7 +648,7 @@ async fn execute_local_command(params: &serde_json::Value) -> Result<serde_json:
                     "duration_ms": started.elapsed().as_millis(),
                     "timed_out": true,
                     "timeout_ms": timeout_ms
-                }),
+                })),
             });
         }
     };
@@ -867,21 +867,21 @@ async fn execute_crip_request(
         .unwrap_or("GET")
         .to_ascii_uppercase();
     let call_path = params.get("path").and_then(serde_json::Value::as_str);
-    if action == "crip_scan" {
-        if let Some(include) = params.get("include") {
-            let Some(items) = include.as_array() else {
-                return Err(TaskError::InvalidParams(
-                    "CRIP include must be an array".into(),
-                ));
-            };
-            if items
-                .iter()
-                .any(|item| !matches!(item.as_str(), Some("menu" | "routes" | "apis")))
-            {
-                return Err(TaskError::InvalidParams(
-                    "CRIP include contains an unknown section".into(),
-                ));
-            }
+    if action == "crip_scan"
+        && let Some(include) = params.get("include")
+    {
+        let Some(items) = include.as_array() else {
+            return Err(TaskError::InvalidParams(
+                "CRIP include must be an array".into(),
+            ));
+        };
+        if items
+            .iter()
+            .any(|item| !matches!(item.as_str(), Some("menu" | "routes" | "apis")))
+        {
+            return Err(TaskError::InvalidParams(
+                "CRIP include contains an unknown section".into(),
+            ));
         }
     }
     validate_crip_query(params.get("query"))?;
@@ -895,6 +895,22 @@ async fn execute_crip_request(
     } else {
         None
     };
+    if op == Some("call") {
+        let fields = unverified_fields(params);
+        if call_method != "GET"
+            && !fields.is_empty()
+            && params
+                .get("acknowledge_unverified")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            && !(call_risk == Some("R2") && params.get("confirm_token").is_some())
+        {
+            return Err(TaskError::InvalidParams(format!(
+                "crip_call 参数非法：未验证字段需要 acknowledge_unverified=true：{}",
+                fields.join(", ")
+            )));
+        }
+    }
     if op == Some("batch") {
         let items = params
             .get("items")
@@ -905,7 +921,7 @@ async fn execute_crip_request(
                 "CRIP batch items must contain 1 to 20 entries".into(),
             ));
         }
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             if item.get("target").is_some() {
                 return Err(TaskError::InvalidParams(
                     "CRIP batch items cannot set target".into(),
@@ -931,6 +947,20 @@ async fn execute_crip_request(
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| TaskError::InvalidParams("CRIP batch item requires path".into()))?;
             validate_crip_operation(params, &method, path, true)?;
+            let fields = unverified_fields(item);
+            if method != "GET"
+                && !fields.is_empty()
+                && item
+                    .get("acknowledge_unverified")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+            {
+                return Err(TaskError::InvalidParams(format!(
+                    "crip_call 参数非法：批量第 {} 条 item 含未验证字段，需要 item 级 acknowledge_unverified=true：{}",
+                    index + 1,
+                    fields.join(", ")
+                )));
+            }
         }
     }
     let timeout_ms = params
@@ -993,17 +1023,17 @@ async fn execute_crip_request(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("CRIP authentication failed")
                 .into(),
-            details: serde_json::json!({
+            details: Box::new(serde_json::json!({
                 "status": login_status,
                 "error_code": login_error_code,
                 "error_msg": login_body.get("message").cloned().unwrap_or(serde_json::Value::Null)
-            }),
-            data: Some(serde_json::json!({
+            })),
+            data: Some(Box::new(serde_json::json!({
                 "op": op.unwrap_or("call"),
                 "authenticated": false,
                 "executed_on": params.get("target").and_then(serde_json::Value::as_str).unwrap_or("edge"),
                 "target_reason": "explicit"
-            })),
+            }))),
         });
     }
     let token = login_body
@@ -1023,57 +1053,12 @@ async fn execute_crip_request(
         }));
     }
     if call_risk == Some("R2") {
-        let unverified_fields = params
-            .get("body")
-            .and_then(serde_json::Value::as_object)
-            .map(|body| {
-                body.keys()
-                    .filter(|key| {
-                        matches!(key.as_str(), "camera_type" | "camera_types" | "confidence")
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if !unverified_fields.is_empty()
-            && params
-                .get("acknowledge_unverified")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-        {
-            return Err(TaskError::InvalidParams(format!(
-                "crip_call 参数非法：未验证字段需要 acknowledge_unverified=true：{}",
-                unverified_fields.join(", ")
-            )));
-        }
         let supplied = params
             .get("confirm_token")
             .and_then(serde_json::Value::as_str);
+        let unverified_fields = unverified_fields(params);
         if supplied.is_none() {
             let token = confirmation_token(params);
-            let unverified_fields = params
-                .get("body")
-                .and_then(serde_json::Value::as_object)
-                .map(|body| {
-                    body.keys()
-                        .filter(|key| {
-                            matches!(key.as_str(), "camera_type" | "camera_types" | "confidence")
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if !unverified_fields.is_empty()
-                && params
-                    .get("acknowledge_unverified")
-                    .and_then(serde_json::Value::as_bool)
-                    != Some(true)
-            {
-                return Err(TaskError::InvalidParams(format!(
-                    "crip_call 参数非法：未验证字段需要 acknowledge_unverified=true：{}",
-                    unverified_fields.join(", ")
-                )));
-            }
             let body = params
                 .get("body")
                 .cloned()
@@ -1083,14 +1068,14 @@ async fn execute_crip_request(
                 call_method,
                 call_path.unwrap_or("/")
             )];
-            if let Some(body_object) = body.as_object() {
-                if !body_object.is_empty() {
-                    impact.push(format!("将写入 {} 个字段：{}", body_object.len(), {
-                        let mut keys = body_object.keys().cloned().collect::<Vec<_>>();
-                        keys.sort();
-                        keys.join(", ")
-                    }));
-                }
+            if let Some(body_object) = body.as_object()
+                && !body_object.is_empty()
+            {
+                impact.push(format!("将写入 {} 个字段：{}", body_object.len(), {
+                    let mut keys = body_object.keys().cloned().collect::<Vec<_>>();
+                    keys.sort();
+                    keys.join(", ")
+                }));
             }
             impact.push(format!(
                 "执行位置：{}",
@@ -1156,10 +1141,12 @@ async fn execute_crip_request(
             if response.status().as_u16() == 401 {
                 return Err(TaskError::AuthUnauthorized {
                     message: "CRIP scan unauthorized".into(),
-                    details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
-                    data: Some(
-                        serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                    details: Box::new(
+                        serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
                     ),
+                    data: Some(Box::new(
+                        serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                    )),
                 });
             }
             responses.push((scan_path, response.text().await.unwrap_or_default()));
@@ -1188,10 +1175,12 @@ async fn execute_crip_request(
                 if response.status().as_u16() == 401 {
                     return Err(TaskError::AuthUnauthorized {
                         message: "CRIP scan unauthorized".into(),
-                        details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
-                        data: Some(
-                            serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                        details: Box::new(
+                            serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
                         ),
+                        data: Some(Box::new(
+                            serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                        )),
                     });
                 }
                 let html = response.text().await.unwrap_or_default();
@@ -1208,10 +1197,12 @@ async fn execute_crip_request(
                     if response.status().as_u16() == 401 {
                         return Err(TaskError::AuthUnauthorized {
                             message: "CRIP scan unauthorized".into(),
-                            details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
-                            data: Some(
-                                serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                            details: Box::new(
+                                serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
                             ),
+                            data: Some(Box::new(
+                                serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                            )),
                         });
                     }
                     let body = response.text().await.unwrap_or_default();
@@ -1237,10 +1228,12 @@ async fn execute_crip_request(
             if response.status().as_u16() == 401 {
                 return Err(TaskError::AuthUnauthorized {
                     message: "CRIP scan unauthorized".into(),
-                    details: serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
-                    data: Some(
-                        serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                    details: Box::new(
+                        serde_json::json!({"status": 401, "error_code": 401, "error_msg": "unauthorized"}),
                     ),
+                    data: Some(Box::new(
+                        serde_json::json!({"op": "scan", "authenticated": false, "executed_on": "edge", "target_reason": "explicit"}),
+                    )),
                 });
             }
             let body = response.text().await.unwrap_or_default();
@@ -1260,14 +1253,13 @@ async fn execute_crip_request(
         javascript.push_str(&dynamic_javascript);
         let (apps, mut routes_detail) = parse_crip_registry(&app_config);
         let (_, menu_routes) = parse_crip_registry(&app_config);
-        if let Ok(registry) = serde_json::from_str::<serde_json::Value>(&app_config) {
-            if let Some(register) = registry
+        if let Ok(registry) = serde_json::from_str::<serde_json::Value>(&app_config)
+            && let Some(register) = registry
                 .get("register")
                 .and_then(serde_json::Value::as_object)
-            {
-                for app in register.keys() {
-                    routes_detail.push(serde_json::json!({"path": format!("/app/{app}/")}));
-                }
+        {
+            for app in register.keys() {
+                routes_detail.push(serde_json::json!({"path": format!("/app/{app}/")}));
             }
         }
         let (js_routes, apis_detail) = parse_crip_javascript(&javascript);
@@ -1368,21 +1360,39 @@ async fn execute_crip_request(
             {
                 request = request.query(query);
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| TaskError::Failed(format!("CRIP batch call failed: {error}")))?;
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    let message = if error.is_timeout() {
+                        "请求超时"
+                    } else {
+                        "无法连接平台"
+                    };
+                    return Err(batch_failed_error(
+                        executed,
+                        index,
+                        "E_TASK_FAILED",
+                        message,
+                    ));
+                }
+            };
             let status = response.status();
             if !status.is_success() {
-                return Err(TaskError::Failed(format!(
-                    "CRIP batch item {index} failed with HTTP {}",
-                    status.as_u16()
-                )));
+                let text = response.text().await.unwrap_or_default();
+                let payload: serde_json::Value =
+                    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+                let code = batch_error_code(&payload);
+                return Err(batch_failed_error(
+                    executed,
+                    index,
+                    code,
+                    &format!("HTTP {}", status.as_u16()),
+                ));
             }
             executed.push(serde_json::json!({
                 "index": index,
-                "ok": status.is_success(),
-                "code": if status.is_success() { "OK" } else { status.as_str() },
+                "ok": true,
+                "code": "OK",
                 "message": format!("HTTP {}", status.as_u16())
             }));
         }
@@ -1690,12 +1700,12 @@ fn validate_crip_operation(
             "CRIP write operation requires target".into(),
         ));
     }
-    if let Some(target) = params.get("target").and_then(serde_json::Value::as_str) {
-        if !matches!(target, "edge" | "client") {
-            return Err(TaskError::InvalidParams(
-                "CRIP target must be edge or client".into(),
-            ));
-        }
+    if let Some(target) = params.get("target").and_then(serde_json::Value::as_str)
+        && !matches!(target, "edge" | "client")
+    {
+        return Err(TaskError::InvalidParams(
+            "CRIP target must be edge or client".into(),
+        ));
     }
     if risk == "R1" && params.get("confirmed").and_then(serde_json::Value::as_bool) != Some(true) {
         return Err(TaskError::InvalidParams(
@@ -1769,25 +1779,98 @@ fn valid_confirmation_token(params: &serde_json::Value, token: &str) -> bool {
     hex::encode(mac.finalize().into_bytes()) == signature
 }
 
-fn canonical_crip_params(params: &serde_json::Value) -> serde_json::Value {
-    match params {
+fn canonical_crip_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
         serde_json::Value::Object(object) => {
             let mut sorted = serde_json::Map::new();
             let mut keys = object.keys().collect::<Vec<_>>();
             keys.sort();
             for key in keys {
-                let value = &object[key];
-                if matches!(key.as_str(), "confirm_token" | "confirmed") {
-                    continue;
-                }
-                sorted.insert(key.clone(), canonical_crip_params(value));
+                sorted.insert(key.clone(), canonical_crip_value(&object[key]));
             }
             serde_json::Value::Object(sorted)
         }
         serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(canonical_crip_params).collect())
+            serde_json::Value::Array(items.iter().map(canonical_crip_value).collect())
         }
         value => value.clone(),
+    }
+}
+
+fn canonical_crip_params(params: &serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(object) = params else {
+        return canonical_crip_value(params);
+    };
+    let mut sorted = serde_json::Map::new();
+    let mut keys = object.keys().collect::<Vec<_>>();
+    keys.sort();
+    for key in keys {
+        if matches!(key.as_str(), "confirm_token" | "confirmed") {
+            continue;
+        }
+        sorted.insert(key.clone(), canonical_crip_value(&object[key]));
+    }
+    serde_json::Value::Object(sorted)
+}
+
+fn unverified_fields(params: &serde_json::Value) -> Vec<String> {
+    let mut fields = params
+        .get("body")
+        .and_then(serde_json::Value::as_object)
+        .map(|body| {
+            body.keys()
+                .filter(|key| matches!(key.as_str(), "camera_type" | "camera_types" | "confidence"))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    fields.sort();
+    fields
+}
+
+fn batch_error_code(payload: &serde_json::Value) -> &'static str {
+    let raw = payload
+        .get("errorCode")
+        .or_else(|| payload.get("data").and_then(|value| value.get("errorCode")))
+        .and_then(serde_json::Value::as_i64);
+    match raw {
+        Some(40001) => "E_INVALID_PARAMS",
+        Some(40101) => "E_AUTH_UNAUTHORIZED",
+        Some(40301) => "E_AUTH_FORBIDDEN",
+        Some(40401) => "E_NOT_FOUND",
+        Some(40901) => "E_CONFLICT",
+        Some(42901) => "E_RATE_LIMITED",
+        Some(50001) => "E_INTERNAL",
+        Some(210032010) => "E_CONFLICT",
+        Some(210014008) => "E_NOT_FOUND",
+        Some(210014001) => "E_INTERNAL",
+        Some(210050021) => "E_INTERNAL",
+        Some(210050004) => "E_NOT_FOUND",
+        Some(210014004) => "E_INVALID_PARAMS",
+        _ => "E_INTERNAL",
+    }
+}
+
+fn batch_failed_error(
+    executed: Vec<serde_json::Value>,
+    index: usize,
+    code: &str,
+    message: &str,
+) -> TaskError {
+    let mut items = executed;
+    items.push(serde_json::json!({
+        "index": index,
+        "ok": false,
+        "code": code,
+        "message": message
+    }));
+    TaskError::FailedWithDetails {
+        message: format!("批量第 {} 条失败，后续未执行", index + 1),
+        details: Box::new(serde_json::json!({
+            "items": items,
+            "failed_index": index,
+            "succeeded": false
+        })),
     }
 }
 
@@ -1998,11 +2081,11 @@ async fn execute_http_request(
         Err(error) if error.is_timeout() => {
             return Err(TaskError::TimedOutWithData {
                 timeout_ms,
-                data: serde_json::json!({
+                data: Box::new(serde_json::json!({
                     "timed_out": true,
                     "timeout_ms": timeout_ms,
                     "duration_ms": started.elapsed().as_millis()
-                }),
+                })),
             });
         }
         Err(error) => return Err(TaskError::Failed(format!("{action} failed: {error}"))),
@@ -2201,6 +2284,126 @@ mod tests {
         .unwrap();
         assert_eq!(result["stdout"], "coglink");
         assert_eq!(result["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_unverified_crip_fields_before_login() {
+        let result = execute_task(
+            "crip_call".into(),
+            serde_json::json!({
+                "op": "call",
+                "base_url": "http://127.0.0.1:1",
+                "username": "user",
+                "password": "secret",
+                "target": "edge",
+                "confirmed": true,
+                "method": "POST",
+                "path": "/usm/camera/add",
+                "body": {"confidence": 0.7, "camera_type": "IPC"}
+            }),
+        )
+        .await;
+        match result {
+            Err(TaskError::InvalidParams(message)) => assert_eq!(
+                message,
+                "crip_call 参数非法：未验证字段需要 acknowledge_unverified=true：camera_type, confidence"
+            ),
+            other => panic!("expected pre-login invalid params, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unverified_batch_items_before_login() {
+        let result = execute_task(
+            "crip_call".into(),
+            serde_json::json!({
+                "op": "batch",
+                "base_url": "http://127.0.0.1:1",
+                "username": "user",
+                "password": "secret",
+                "target": "edge",
+                "confirmed": true,
+                "items": [
+                    {"method": "GET", "path": "/echo"},
+                    {"method": "POST", "path": "/usm/camera/add", "body": {"camera_type": "IPC"}}
+                ]
+            }),
+        )
+        .await;
+        match result {
+            Err(TaskError::InvalidParams(message)) => assert_eq!(
+                message,
+                "crip_call 参数非法：批量第 2 条 item 含未验证字段，需要 item 级 acknowledge_unverified=true：camera_type"
+            ),
+            other => panic!("expected pre-login invalid params, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn canonical_params_only_strip_top_level_confirmation_fields() {
+        let params = serde_json::json!({
+            "confirmed": true,
+            "confirm_token": "top",
+            "b": 1,
+            "a": {"z": 2, "a": 1},
+            "body": {
+                "confirmed": true,
+                "confirm_token": "nested",
+                "camera_type": "IPC"
+            },
+            "items": [{"confirm_token": "inner", "confirmed": true}]
+        });
+        let canonical = canonical_crip_params(&params);
+        assert!(canonical.get("confirmed").is_none());
+        assert!(canonical.get("confirm_token").is_none());
+        assert_eq!(canonical["body"]["confirmed"], true);
+        assert_eq!(canonical["body"]["confirm_token"], "nested");
+        assert_eq!(canonical["items"][0]["confirm_token"], "inner");
+        assert_eq!(canonical["items"][0]["confirmed"], true);
+        let text = serde_json::to_string(&canonical).unwrap();
+        assert_eq!(
+            text,
+            r#"{"a":{"a":1,"z":2},"b":1,"body":{"camera_type":"IPC","confirm_token":"nested","confirmed":true},"items":[{"confirm_token":"inner","confirmed":true}]}"#
+        );
+    }
+
+    #[test]
+    fn batch_failure_carries_structured_item_details() {
+        assert_eq!(batch_error_code(&serde_json::json!({})), "E_INTERNAL");
+        assert_eq!(
+            batch_error_code(&serde_json::json!({"errorCode": 50001})),
+            "E_INTERNAL"
+        );
+        assert_eq!(
+            batch_error_code(&serde_json::json!({"data": {"errorCode": 40101}})),
+            "E_AUTH_UNAUTHORIZED"
+        );
+        assert_eq!(
+            batch_error_code(&serde_json::json!({"errorCode": 210014004})),
+            "E_INVALID_PARAMS"
+        );
+        let error = batch_failed_error(
+            vec![serde_json::json!({
+                "index": 0,
+                "ok": true,
+                "code": "OK",
+                "message": "HTTP 200"
+            })],
+            1,
+            "E_INTERNAL",
+            "HTTP 500",
+        );
+        match error {
+            TaskError::FailedWithDetails { message, details } => {
+                assert_eq!(message, "批量第 2 条失败，后续未执行");
+                assert_eq!(details["failed_index"], 1);
+                assert_eq!(details["succeeded"], false);
+                assert_eq!(details["items"].as_array().unwrap().len(), 2);
+                assert_eq!(details["items"][1]["code"], "E_INTERNAL");
+                assert_eq!(details["items"][1]["message"], "HTTP 500");
+            }
+            other => panic!("expected failed details, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -50,6 +50,10 @@ pub enum TaskEvent {
         outcome: TaskOutcome,
         message: String,
     },
+    FinishedWithFailure {
+        message: String,
+        details: serde_json::Value,
+    },
     FinishedWithAuthError {
         message: String,
         details: serde_json::Value,
@@ -80,16 +84,20 @@ pub enum TaskError {
     TimedOutWith(u64),
     TimedOutWithData {
         timeout_ms: u64,
-        data: serde_json::Value,
+        data: Box<serde_json::Value>,
     },
     InvalidParams(String),
     AuthUnauthorized {
         message: String,
-        details: serde_json::Value,
-        data: Option<serde_json::Value>,
+        details: Box<serde_json::Value>,
+        data: Option<Box<serde_json::Value>>,
     },
-    Succeeded(serde_json::Value),
+    Succeeded(Box<serde_json::Value>),
     Failed(String),
+    FailedWithDetails {
+        message: String,
+        details: Box<serde_json::Value>,
+    },
 }
 
 pub type Job = Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send + 'static>>;
@@ -297,7 +305,9 @@ async fn run_item(mut item: WorkItem) {
         Ok(Some(Ok(Ok(())))) => TaskEvent::Finished {
             outcome: TaskOutcome::Succeeded,
         },
-        Ok(Some(Ok(Err(TaskError::Succeeded(data))))) => TaskEvent::FinishedWithData { data },
+        Ok(Some(Ok(Err(TaskError::Succeeded(data))))) => {
+            TaskEvent::FinishedWithData { data: *data }
+        }
         Ok(None) | Ok(Some(Ok(Err(TaskError::Cancelled)))) => TaskEvent::Finished {
             outcome: TaskOutcome::Cancelled,
         },
@@ -309,20 +319,29 @@ async fn run_item(mut item: WorkItem) {
             TaskEvent::FinishedWithTimeout { timeout_ms }
         }
         Ok(Some(Ok(Err(TaskError::TimedOutWithData { timeout_ms, data })))) => {
-            TaskEvent::FinishedWithTimeoutData { timeout_ms, data }
+            TaskEvent::FinishedWithTimeoutData {
+                timeout_ms,
+                data: *data,
+            }
         }
         Ok(Some(Ok(Err(TaskError::Failed(message))))) => TaskEvent::FinishedWithError {
             outcome: TaskOutcome::Failed,
             message,
         },
+        Ok(Some(Ok(Err(TaskError::FailedWithDetails { message, details })))) => {
+            TaskEvent::FinishedWithFailure {
+                message,
+                details: *details,
+            }
+        }
         Ok(Some(Ok(Err(TaskError::AuthUnauthorized {
             message,
             details,
             data,
         })))) => TaskEvent::FinishedWithAuthError {
             message,
-            details,
-            data,
+            details: *details,
+            data: data.map(|value| *value),
         },
         Ok(Some(Ok(Err(TaskError::InvalidParams(message))))) => TaskEvent::FinishedWithError {
             outcome: TaskOutcome::NotExecuted,
@@ -393,6 +412,14 @@ pub fn task_result_from_event(
                 TaskError::Failed(message)
             },
         )),
+        TaskEvent::FinishedWithFailure { message, details } => Some(result_for_task_error(
+            request_id,
+            task_id,
+            TaskError::FailedWithDetails {
+                message,
+                details: Box::new(details),
+            },
+        )),
         TaskEvent::FinishedWithAuthError {
             message,
             details,
@@ -402,8 +429,8 @@ pub fn task_result_from_event(
             task_id,
             TaskError::AuthUnauthorized {
                 message,
-                details,
-                data,
+                details: Box::new(details),
+                data: data.map(Box::new),
             },
         )),
         TaskEvent::FinishedWithData { data } => Some(ResultMessage::new(
@@ -444,6 +471,7 @@ pub fn progress_message_from_event(
         )),
         TaskEvent::Finished { .. }
         | TaskEvent::FinishedWithError { .. }
+        | TaskEvent::FinishedWithFailure { .. }
         | TaskEvent::FinishedWithAuthError { .. }
         | TaskEvent::FinishedWithData { .. }
         | TaskEvent::FinishedWithTimeout { .. }
@@ -506,10 +534,10 @@ pub fn result_for_task_error(
             return result_for_timeout(request_id, task_id.into(), timeout_ms);
         }
         TaskError::TimedOutWithData { timeout_ms, data } => {
-            return result_for_timeout_data(request_id, task_id.into(), timeout_ms, data);
+            return result_for_timeout_data(request_id, task_id.into(), timeout_ms, *data);
         }
         TaskError::InvalidParams(message) => {
-            (TaskOutcome::NotExecuted, ErrorCode::EInvalidParams, message)
+            (TaskOutcome::Failed, ErrorCode::EInvalidParams, message)
         }
         TaskError::AuthUnauthorized {
             message,
@@ -520,7 +548,7 @@ pub fn result_for_task_error(
                 request_id.clone(),
                 task_id,
                 TaskOutcome::Failed,
-                data,
+                data.map(|value| *value),
                 Some(
                     ErrorObject::new(
                         ErrorCode::EAuthUnauthorized,
@@ -528,7 +556,7 @@ pub fn result_for_task_error(
                         ErrorSource::EdgeAgent,
                         request_id,
                     )
-                    .with_details(details)
+                    .with_details(*details)
                     .expect("authentication details are an object"),
                 ),
             );
@@ -539,6 +567,17 @@ pub fn result_for_task_error(
             String::new(),
         ),
         TaskError::Failed(message) => (TaskOutcome::Failed, ErrorCode::ETaskFailed, message),
+        TaskError::FailedWithDetails { message, details } => {
+            let error = ErrorObject::new(
+                ErrorCode::ETaskFailed,
+                message,
+                ErrorSource::EdgeAgent,
+                request_id.clone(),
+            )
+            .with_details(*details)
+            .expect("failure details are an object");
+            return ResultMessage::new(request_id, task_id, TaskOutcome::Failed, None, Some(error));
+        }
     };
     ResultMessage::new(
         request_id.clone(),
@@ -816,5 +855,46 @@ mod tests {
         .unwrap();
         assert_eq!(progress.task_id, "task");
         assert_eq!(progress.phase, "running");
+    }
+
+    #[test]
+    fn invalid_params_results_are_failed_with_e_invalid_params() {
+        let result = task_result_from_event(
+            "req-1",
+            "task-1",
+            TaskEvent::FinishedWithError {
+                outcome: TaskOutcome::NotExecuted,
+                message: "bad params".into(),
+            },
+        )
+        .expect("terminal event");
+        assert_eq!(result.outcome, TaskOutcome::Failed);
+        let error = result.error.expect("error");
+        assert_eq!(error.code(), ErrorCode::EInvalidParams);
+        assert_eq!(error.message(), "bad params");
+    }
+
+    #[test]
+    fn failed_task_details_are_preserved() {
+        let details = serde_json::json!({
+            "items": [{"index": 0, "ok": false, "code": "E_INTERNAL", "message": "HTTP 500"}],
+            "failed_index": 0,
+            "succeeded": false
+        });
+        let result = task_result_from_event(
+            "req-1",
+            "task-1",
+            TaskEvent::FinishedWithFailure {
+                message: "批量第 1 条失败，后续未执行".into(),
+                details: details.clone(),
+            },
+        )
+        .expect("terminal event");
+        assert_eq!(result.outcome, TaskOutcome::Failed);
+        assert!(result.data.is_none());
+        let error = result.error.expect("error");
+        assert_eq!(error.code(), ErrorCode::ETaskFailed);
+        assert_eq!(error.message(), "批量第 1 条失败，后续未执行");
+        assert_eq!(error.details(), Some(&details));
     }
 }

@@ -17,6 +17,15 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const REMOTE_ACTIONS: [&str; 7] = [
+    "tcp_probe",
+    "exec",
+    "ssh_exec",
+    "http_request",
+    "crip_scan",
+    "crip_call",
+    "serial_exec",
+];
 
 #[derive(Debug, Clone)]
 pub struct ClientRuntimeConfig {
@@ -34,16 +43,26 @@ impl ClientRuntimeConfig {
     pub fn from_path_or_environment(path: Option<String>) -> Result<Self, String> {
         let environment = std::env::var("COGLINK_ENV").unwrap_or_else(|_| "site".into());
         let path = path.or_else(|| std::env::var("COGLINK_CONFIG").ok());
-        let document = match path {
-            Some(path) => ConfigDocument::from_yaml(
-                &std::fs::read_to_string(path).map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?,
-            None => ConfigDocument::default_for(&environment),
+        let (client, center) = match path {
+            Some(path) => {
+                let yaml = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+                match ConfigDocument::from_yaml(&yaml) {
+                    Ok(document) => (document.client, document.center),
+                    Err(document_error) => {
+                        let client = serde_yaml::from_str::<ClientConfig>(&yaml)
+                            .map_err(|_| document_error.to_string())?;
+                        (client, ConfigDocument::default_for(&environment).center)
+                    }
+                }
+            }
+            None => {
+                let document = ConfigDocument::default_for(&environment);
+                (document.client, document.center)
+            }
         };
         Ok(Self {
-            client: document.client,
-            center: document.center,
+            client,
+            center,
             client_id: std::env::var("COGLINK_CLIENT_ID").unwrap_or_default(),
             client_secret: std::env::var("COGLINK_CLIENT_SECRET").unwrap_or_default(),
         })
@@ -145,7 +164,7 @@ impl ClientRuntime {
             "ljb_disconnect" => self.disconnect(arguments).await,
             "ljb_devices" => self.devices(arguments).await,
             "ljb_call" => self.remote_call(arguments).await,
-            _ => unavailable("unknown tool"),
+            _ => invalid_params("unknown tool"),
         }
     }
 
@@ -973,17 +992,7 @@ impl ClientRuntime {
         let Some(action) = required_string(&arguments, "action") else {
             return invalid_params("action is required");
         };
-        if ![
-            "tcp_probe",
-            "exec",
-            "ssh_exec",
-            "http_request",
-            "crip_scan",
-            "crip_call",
-            "serial_exec",
-        ]
-        .contains(&action)
-        {
+        if !REMOTE_ACTIONS.contains(&action) {
             return invalid_params("unsupported action");
         }
         let Some(session_id) = self.active_conn_id.clone() else {
@@ -1168,7 +1177,7 @@ fn tool_definitions() -> Vec<Value> {
             "ljb_devices" => json!({"type":"object","properties":{"device_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"include_offline":{"type":"boolean"}},"additionalProperties":false}),
             "ljb_session" | "ljb_disconnect" => json!({"type":"object","properties":{"conn_id":{"type":"string"}},"additionalProperties":false}),
             "ljb_connect" => json!({"type":"object","properties":{"device_id":{"type":"string"},"password":{"type":"string"},"purpose":{"type":"string"}},"required":["device_id","password"],"additionalProperties":false}),
-            "ljb_call" => json!({"type":"object","properties":{"action":{"type":"string","enum":["tcp_probe","exec","ssh_exec","http_request","crip_scan","crip_call","serial_exec"]},"args":{"type":"object"},"request_id":{"type":"string"},"heartbeat_interval_ms":{"type":"integer"},"deadline_ms":{"type":"integer"},"stale_ttl_ms":{"type":"integer"}},"required":["action"],"additionalProperties":false}),
+            "ljb_call" => json!({"type":"object","properties":{"action":{"type":"string","enum":REMOTE_ACTIONS},"args":{"type":"object"},"request_id":{"type":"string"},"heartbeat_interval_ms":{"type":"integer"},"deadline_ms":{"type":"integer"},"stale_ttl_ms":{"type":"integer"}},"required":["action"],"additionalProperties":false}),
             "sync_submit" => json!({"type":"object","properties":{"changes":{"type":"array"},"node_id":{"type":"string"},"base_version":{"type":"string"},"summary":{"type":"string"}},"required":["changes"],"additionalProperties":false}),
             "sync_download" => json!({"type":"object","properties":{"node_id":{"type":"string"},"version":{"type":"string"},"mode":{"type":"string","enum":["auto","full","delta"]},"discard_uncommitted":{"type":"boolean"},"discard_reason":{"type":"string"}},"additionalProperties":false}),
             "sync_list_submissions" => json!({"type":"object","properties":{"status":{"type":"string","enum":["pending","accepted","rejected","all"]},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string"}},"additionalProperties":false}),
@@ -1388,7 +1397,11 @@ fn error_with_details(code: ErrorCode, message: &str, details: Value) -> Value {
     serde_json::to_value(error).unwrap()
 }
 fn map_http_error(error: reqwest::Error) -> Value {
-    if error.status() == Some(reqwest::StatusCode::FORBIDDEN) {
+    if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+        error_result(ErrorCode::ENotFound, "submission not found")
+    } else if error.status() == Some(reqwest::StatusCode::FORBIDDEN)
+        || error.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
+    {
         error_result(ErrorCode::EAuthForbidden, "Center rejected the request")
     } else {
         unavailable(error.to_string())
@@ -1515,6 +1528,21 @@ mod tests {
     fn exposes_the_frozen_tool_set() {
         assert_eq!(tool_names().len(), 17);
         assert!(tool_names().contains(&"kb_search".into()));
+    }
+
+    #[test]
+    fn advertises_all_python_remote_actions() {
+        let tool = tool_definitions()
+            .into_iter()
+            .find(|tool| tool["name"] == "ljb_call")
+            .unwrap();
+        let actions = tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.len(), REMOTE_ACTIONS.len());
+        for action in REMOTE_ACTIONS {
+            assert!(actions.iter().any(|value| value == action));
+        }
     }
 
     #[tokio::test]

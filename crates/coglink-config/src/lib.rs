@@ -10,7 +10,6 @@ pub struct SiteConfig {
     pub id: String,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CenterConfig {
     pub database: DatabaseConfig,
     pub server: ServerConfig,
@@ -20,16 +19,24 @@ pub struct CenterConfig {
     pub knowledge: KnowledgeConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_enroll_token: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CenterSecurityConfig {
     pub session_secret: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
 }
 impl Default for CenterSecurityConfig {
     fn default() -> Self {
         Self {
             session_secret: "change-me".into(),
+            client_id: String::new(),
+            client_secret: String::new(),
         }
     }
 }
@@ -56,7 +63,6 @@ impl Default for KnowledgeConfig {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     pub url: String,
 }
@@ -224,6 +230,8 @@ impl ConfigDocument {
                 },
                 security: CenterSecurityConfig {
                     session_secret: "change-me".into(),
+                    client_id: String::new(),
+                    client_secret: String::new(),
                 },
                 knowledge: KnowledgeConfig {
                     embedding_model: "coglink-embedding".into(),
@@ -234,6 +242,7 @@ impl ConfigDocument {
                     tokenizer_version: "fts5-cjk-v1".into(),
                 },
                 ca_pem: None,
+                edge_enroll_token: None,
             },
             client: ClientConfig {
                 center: ClientCenterConfig {
@@ -329,6 +338,14 @@ mod tests {
         let config = ConfigDocument::from_yaml(template).expect("site template is compatible");
         assert_eq!(config.site.id, DEFAULT_ENVIRONMENT);
         assert_eq!(config.edge.center.reconnect_max_ms, 60_000);
+    }
+    #[test]
+    fn parses_deployment_center_template_with_pool_settings() {
+        let template = include_str!("../../../porting/deploy/center/config/center.yaml.example");
+        let config = serde_yaml::from_str::<CenterConfig>(template)
+            .expect("deployment template is compatible");
+        assert!(config.database.url.contains("postgres://"));
+        assert!(!config.edge_enroll_token.unwrap_or_default().is_empty());
     }
     #[test]
     fn minimal_document_gets_operational_defaults() {

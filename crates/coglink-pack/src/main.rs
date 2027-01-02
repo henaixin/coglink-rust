@@ -13,6 +13,10 @@ fn run() -> Result<(), ConfigError> {
     let mut arguments = env::args().skip(1);
     let command = arguments.next().unwrap_or_default();
     let component = arguments.next().unwrap_or_default();
+    if command == "--help" || command == "-h" || command.is_empty() {
+        eprintln!("usage: coglink-pack render <center|client|edge> | metadata");
+        process::exit(2);
+    }
     let config = env::var("CONFIG").map_err(|_| ConfigError::MissingSecret("CONFIG"))?;
     if command == "metadata" {
         let document = coglink_config::ConfigDocument::from_yaml(&config)?;

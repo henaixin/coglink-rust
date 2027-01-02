@@ -130,9 +130,8 @@ pub fn execute_serial(
 
 /// Capabilities advertised in the WebSocket register message.
 pub fn capabilities() -> Vec<String> {
-    let mut values = Vec::new();
+    let mut values = vec![SERIAL_EXEC.to_owned()];
     if cfg!(windows) {
-        values.push(SERIAL_EXEC.to_owned());
         values.push("serial_exec=true".into());
     } else {
         values.push("serial_exec=false".into());

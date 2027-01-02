@@ -13,6 +13,9 @@ database:
 
 security:
   session_secret: __COGLINK_SESSION_SECRET__
+  client_id: __COGLINK_CLIENT_ID__
+  client_secret: __COGLINK_CLIENT_SECRET__
+edge_enroll_token: __COGLINK_EDGE_ENROLL_TOKEN__
 
 knowledge:
   embedding_model: coglink-embedding

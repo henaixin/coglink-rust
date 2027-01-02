@@ -213,29 +213,23 @@ impl ControllerRuntime {
                         let event = match command {
                             ControllerCommand::Enroll(request) => {
                                 let _ = event_tx.send(ControllerEvent::EnrollmentStarted).await;
-                                ControllerEvent::EnrollmentSucceeded(DeviceInfo {
-                                    device_id: "edge-local".into(),
-                                    name: request.device_name,
-                                    platform: std::env::consts::OS.into(),
-                                    serial_number: None,
-                                    capabilities: vec!["controller".into()],
-                                })
+                                ControllerEvent::EnrollmentFailed(format!(
+                                    "Enrollment request for {} requires an active Edge enrollment service",
+                                    request.device_name
+                                ))
                             }
                             ControllerCommand::Connect => {
-                                ControllerEvent::ConnectionChanged(ConnectionStatus::Connected)
+                                ControllerEvent::ConnectionChanged(ConnectionStatus::Failed)
                             }
                             ControllerCommand::Disconnect => {
                                 ControllerEvent::ConnectionChanged(ConnectionStatus::Disconnected)
                             }
-                            ControllerCommand::RefreshDevice => ControllerEvent::DeviceUpdated(
-                                DeviceInfo {
-                                    device_id: "edge-local".into(),
-                                    name: "edge".into(),
-                                    platform: std::env::consts::OS.into(),
-                                    serial_number: None,
-                                    capabilities: vec!["controller".into()],
-                                },
-                            ),
+                            ControllerCommand::RefreshDevice => ControllerEvent::TaskLog(TaskLogEntry {
+                                task_id: "device".into(),
+                                timestamp: "now".into(),
+                                level: TaskLogLevel::Warning,
+                                message: "Device refresh requires an active Edge session".into(),
+                            }),
                             ControllerCommand::CancelTask { task_id } => {
                                 ControllerEvent::TaskLog(TaskLogEntry {
                                     task_id,
@@ -900,7 +894,7 @@ mod tests {
             );
             assert!(matches!(
                 events.recv().await,
-                Some(ControllerEvent::EnrollmentSucceeded(_))
+                Some(ControllerEvent::EnrollmentFailed(_))
             ));
         });
     }

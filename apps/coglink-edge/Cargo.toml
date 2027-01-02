@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sm2.workspace = true
+sha2.workspace = true
 coglink-actions = { path = "../../crates/coglink-actions" }
 coglink-config = { path = "../../crates/coglink-config" }
 coglink-protocol = { path = "../../crates/coglink-protocol" }
@@ -12,12 +17,14 @@ coglink-ui-gpui = { path = "../../crates/coglink-ui-gpui" }
 coglink-identity = { path = "../../crates/coglink-identity" }
 coglink-runner = { path = "../../crates/coglink-runner" }
 futures-util.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 uuid.workspace = true
+chrono.workspace = true
 
 [lints]
 workspace = true

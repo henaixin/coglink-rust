@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS admin.token (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_at TIMESTAMPTZ
 );
+ALTER TABLE admin.token ADD COLUMN IF NOT EXISTS token_prefix TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS admin.audit (
     audit_id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -55,6 +56,13 @@ CREATE TABLE IF NOT EXISTS admin.audit (
     resource TEXT NOT NULL,
     metadata JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS admin.login_lock (
+    email TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    first_failure_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    locked_until TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS forward.principal (
     principal_id TEXT PRIMARY KEY,

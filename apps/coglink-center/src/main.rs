@@ -1,11 +1,14 @@
 use axum::{
     Json, Router,
+    extract::Request,
     extract::{
         Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode},
-    response::Html,
+    middleware,
+    middleware::Next,
+    response::{Html, Response},
     routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -61,11 +64,12 @@ struct AppState {
     client_id: String,
     client_secret: String,
     outbox_inflight: Arc<Mutex<HashMap<i64, bool>>>,
+    login_attempts: Arc<Mutex<HashMap<String, LoginWindow>>>,
 }
 
 #[derive(Debug, Clone)]
 struct AdminAuth {
-    session_id: String,
+    session_id: Option<String>,
     user_id: String,
     role: String,
     csrf: String,
@@ -73,6 +77,7 @@ struct AdminAuth {
 
 #[derive(Debug, Deserialize)]
 struct LoginRequest {
+    #[serde(alias = "username")]
     email: String,
     password: String,
 }
@@ -85,6 +90,14 @@ struct CreateTokenRequest {
     role: String,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default)]
+    ttl_days: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct LoginWindow {
+    failures: u32,
+    first_failure: chrono::DateTime<chrono::Utc>,
 }
 
 fn admin_error(
@@ -94,7 +107,9 @@ fn admin_error(
 ) -> (StatusCode, Json<serde_json::Value>) {
     (
         status,
-        Json(json!({"error": {"code": code, "message": message}})),
+        Json(
+            json!({"error": {"code": code, "message": message, "source": "center", "retryable": status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()}}),
+        ),
     )
 }
 
@@ -121,10 +136,48 @@ async fn admin_auth(
             "storage is unavailable",
         ));
     };
+    let bearer = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if let Some(token) = bearer {
+        let row = sqlx::query("SELECT token_id, user_id, role, enabled, expires_at, revoked_at FROM admin.token WHERE token_hash = $1")
+            .bind(hash_secret(token)).fetch_optional(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token lookup failed"))?;
+        let Some(row) = row else {
+            return Err(admin_error(
+                StatusCode::UNAUTHORIZED,
+                "E_AUTH_UNAUTHORIZED",
+                "invalid credentials",
+            ));
+        };
+        let expires_at: Option<chrono::DateTime<chrono::Utc>> = row.get("expires_at");
+        if !row.get::<bool, _>("enabled")
+            || row
+                .get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")
+                .is_some()
+            || expires_at.is_some_and(|value| value <= chrono::Utc::now())
+        {
+            return Err(admin_error(
+                StatusCode::UNAUTHORIZED,
+                "E_AUTH_UNAUTHORIZED",
+                "token is expired or revoked",
+            ));
+        }
+        let _ = sqlx::query("UPDATE admin.token SET last_used_at = now() WHERE token_id = $1")
+            .bind(row.get::<String, _>("token_id"))
+            .execute(storage.pool())
+            .await;
+        return Ok(AdminAuth {
+            session_id: None,
+            user_id: row.get("user_id"),
+            role: row.get("role"),
+            csrf: String::new(),
+        });
+    }
     let Some(session_id) = cookie_value(headers, "coglink_session") else {
         return Err(admin_error(
             StatusCode::UNAUTHORIZED,
-            "E_UNAUTHORIZED",
+            "E_AUTH_UNAUTHORIZED",
             "admin session is required",
         ));
     };
@@ -133,7 +186,7 @@ async fn admin_auth(
     let Some(row) = row else {
         return Err(admin_error(
             StatusCode::UNAUTHORIZED,
-            "E_UNAUTHORIZED",
+            "E_AUTH_UNAUTHORIZED",
             "admin session is required",
         ));
     };
@@ -142,12 +195,12 @@ async fn admin_auth(
     if revoked_at.is_some() || expires_at <= chrono::Utc::now() || row.get::<bool, _>("disabled") {
         return Err(admin_error(
             StatusCode::UNAUTHORIZED,
-            "E_UNAUTHORIZED",
+            "E_AUTH_UNAUTHORIZED",
             "admin session is expired or revoked",
         ));
     }
     Ok(AdminAuth {
-        session_id,
+        session_id: Some(session_id),
         user_id: row.get("user_id"),
         role: row.get("role"),
         csrf: row
@@ -169,7 +222,7 @@ fn require_role(
     allowed.then_some(()).ok_or_else(|| {
         admin_error(
             StatusCode::FORBIDDEN,
-            "E_FORBIDDEN",
+            "E_AUTH_FORBIDDEN",
             "insufficient admin role",
         )
     })
@@ -179,25 +232,65 @@ fn require_csrf(
     auth: &AdminAuth,
     headers: &HeaderMap,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if auth.session_id.is_none() {
+        return Ok(());
+    }
     let supplied = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    (supplied == Some(auth.csrf.as_str()))
+    (supplied.is_some_and(|value| hash_secret(value) == auth.csrf))
         .then_some(())
-        .ok_or_else(|| admin_error(StatusCode::FORBIDDEN, "E_CSRF", "CSRF token is required"))
+        .ok_or_else(|| {
+            admin_error(
+                StatusCode::FORBIDDEN,
+                "E_AUTH_FORBIDDEN",
+                "CSRF token is required",
+            )
+        })
 }
 
 async fn admin_login(
     State(state): State<AppState>,
+    request_headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<(HeaderMap, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    let Some(storage) = state.storage else {
+    if let Some(origin) = request_headers
+        .get("origin")
+        .and_then(|value| value.to_str().ok())
+    {
+        let allowed = request_headers
+            .get("host")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|host| origin.ends_with(host));
+        if !allowed {
+            return Err(admin_error(
+                StatusCode::FORBIDDEN,
+                "E_AUTH_FORBIDDEN",
+                "origin is not allowed",
+            ));
+        }
+    }
+    let Some(storage) = state.storage.clone() else {
         return Err(admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "E_UNAVAILABLE",
             "storage is unavailable",
         ));
     };
+    let key = request.email.trim().to_lowercase();
+    {
+        let attempts = state.login_attempts.lock().await;
+        if let Some(window) = attempts.get(&key)
+            && window.first_failure + chrono::Duration::minutes(5) > chrono::Utc::now()
+            && window.failures >= 5
+        {
+            return Err(admin_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "E_RATE_LIMITED",
+                "too many failed login attempts",
+            ));
+        }
+    }
     let row = sqlx::query(
         "SELECT user_id, password_hash, role, disabled FROM admin.user WHERE email = $1",
     )
@@ -212,39 +305,111 @@ async fn admin_login(
         )
     })?;
     let Some(row) = row else {
+        record_login_failure(&state, &key).await;
         return Err(admin_error(
             StatusCode::UNAUTHORIZED,
-            "E_UNAUTHORIZED",
+            "E_AUTH_UNAUTHORIZED",
             "invalid credentials",
         ));
     };
     if row.get::<bool, _>("disabled")
-        || hash_secret(&request.password) != row.get::<String, _>("password_hash")
+        || !verify_password(&request.password, &row.get::<String, _>("password_hash"))
     {
+        record_login_failure(&state, &key).await;
         return Err(admin_error(
             StatusCode::UNAUTHORIZED,
-            "E_UNAUTHORIZED",
+            "E_AUTH_UNAUTHORIZED",
             "invalid credentials",
         ));
     }
+    state.login_attempts.lock().await.remove(&key);
     let session_id = uuid::Uuid::new_v4().to_string();
     let csrf = uuid::Uuid::new_v4().to_string();
+    let csrf_hash = hash_secret(&csrf);
+    let user_id = row.get::<String, _>("user_id");
+    sqlx::query(
+        "UPDATE admin.session SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(&user_id)
+    .execute(storage.pool())
+    .await
+    .map_err(|_| {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "E_STORAGE",
+            "session rotation failed",
+        )
+    })?;
     sqlx::query("INSERT INTO admin.session (session_id, user_id, csrf_hash, expires_at) VALUES ($1, $2, $3, now() + interval '8 hours')")
-        .bind(&session_id).bind(row.get::<String, _>("user_id")).bind(&csrf).execute(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "session creation failed"))?;
+        .bind(&session_id).bind(&user_id).bind(&csrf_hash).execute(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "session creation failed"))?;
+    write_audit(
+        &storage,
+        Some(&user_id),
+        "login_succeeded",
+        "admin.session",
+        &session_id,
+        "succeeded",
+    )
+    .await;
     let mut headers = HeaderMap::new();
+    let secure = request_headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"));
+    let secure_flag = if secure { "; Secure" } else { "" };
     headers.insert(
         "set-cookie",
         HeaderValue::from_str(&format!(
-            "coglink_session={session_id}; HttpOnly; SameSite=Lax; Path=/"
+            "coglink_session={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800{secure_flag}"
         ))
         .expect("valid session cookie"),
+    );
+    headers.append(
+        "set-cookie",
+        HeaderValue::from_str(&format!(
+            "coglink_session_sig={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800{secure_flag}",
+            hash_secret(&session_id)
+        ))
+        .expect("valid signature cookie"),
+    );
+    headers.append(
+        "set-cookie",
+        HeaderValue::from_str(&format!(
+            "coglink_csrf={csrf}; SameSite=Lax; Path=/; Max-Age=28800{secure_flag}"
+        ))
+        .expect("valid CSRF cookie"),
     );
     Ok((
         headers,
         Json(
-            json!({"authenticated": true, "csrf_token": csrf, "role": row.get::<String, _>("role")}),
+            json!({"authenticated": true, "user": {"user_id": user_id, "role": row.get::<String, _>("role")}, "csrf_token": csrf, "expires_at": chrono::Utc::now() + chrono::Duration::hours(8)}),
         ),
     ))
+}
+
+async fn record_login_failure(state: &AppState, key: &str) {
+    let mut attempts = state.login_attempts.lock().await;
+    let now = chrono::Utc::now();
+    let window = attempts.entry(key.to_owned()).or_insert(LoginWindow {
+        failures: 0,
+        first_failure: now,
+    });
+    if window.first_failure + chrono::Duration::minutes(5) <= now {
+        window.failures = 0;
+        window.first_failure = now;
+    }
+    window.failures += 1;
+    if let Some(storage) = &state.storage {
+        write_audit(
+            storage,
+            None,
+            "login_failed",
+            "admin.session",
+            "",
+            "rejected",
+        )
+        .await;
+    }
 }
 
 async fn admin_session(
@@ -253,19 +418,19 @@ async fn admin_session(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     Ok(Json(
-        json!({"authenticated": true, "user_id": auth.user_id, "role": auth.role, "csrf_token": auth.csrf}),
+        json!({"authenticated": true, "user_id": auth.user_id, "role": auth.role, "csrf_required": auth.session_id.is_some()}),
     ))
 }
 
 async fn admin_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(HeaderMap, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     require_csrf(&auth, &headers)?;
-    if let Some(storage) = state.storage {
+    if let Some(storage) = state.storage.clone() {
         sqlx::query("UPDATE admin.session SET revoked_at = now() WHERE session_id = $1")
-            .bind(auth.session_id)
+            .bind(auth.session_id.as_deref())
             .execute(storage.pool())
             .await
             .map_err(|_| {
@@ -276,7 +441,31 @@ async fn admin_logout(
                 )
             })?;
     }
-    Ok(StatusCode::NO_CONTENT)
+    let mut response = HeaderMap::new();
+    response.insert(
+        "set-cookie",
+        HeaderValue::from_static("coglink_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    response.append(
+        "set-cookie",
+        HeaderValue::from_static("coglink_session_sig=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    response.append(
+        "set-cookie",
+        HeaderValue::from_static("coglink_csrf=; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    if let Some(storage) = state.storage.clone() {
+        write_audit(
+            &storage,
+            Some(&auth.user_id),
+            "logout",
+            "admin.session",
+            "",
+            "succeeded",
+        )
+        .await;
+    }
+    Ok((response, Json(json!({"ok": true}))))
 }
 
 async fn admin_me(
@@ -285,13 +474,51 @@ async fn admin_me(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     require_role(&auth, "viewer")?;
-    Ok(Json(json!({"user_id": auth.user_id, "role": auth.role})))
+    Ok(Json(
+        json!({"user_id": auth.user_id, "role": auth.role, "actor_type": "admin", "csrf_required": auth.session_id.is_some()}),
+    ))
 }
 
 async fn admin_html() -> Html<&'static str> {
     Html(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Coglink Center</title></head><body><main><h1>Coglink Center</h1><p>Use the Admin API to manage this Center.</p></main></body></html>",
     )
+}
+
+async fn admin_page(axum::extract::Path(path): axum::extract::Path<String>) -> Html<String> {
+    let title = if path == "login" {
+        "Login"
+    } else {
+        "Center Admin"
+    };
+    let body = if path == "login" {
+        "<form method=\"post\" action=\"/api/v1/admin/session\"><label>Username <input name=\"username\" autocomplete=\"username\"></label><label>Password <input type=\"password\" name=\"password\" autocomplete=\"current-password\"></label><button type=\"submit\">Sign in</button></form>"
+    } else {
+        "<nav><a href=\"/admin/tasks\">Tasks</a> <a href=\"/admin/devices\">Devices</a> <a href=\"/admin/clients\">Clients</a> <a href=\"/admin/connections\">Connections</a> <a href=\"/admin/kb\">Knowledge base</a> <a href=\"/admin/tokens\">Tokens</a> <a href=\"/admin/audit\">Audit</a></nav><table><thead><tr><th>Name</th><th>Status</th></tr></thead><tbody id=\"admin-data\"></tbody></table>"
+    };
+    Html(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><h1>{title}</h1>{body}</main></body></html>"
+    ))
+}
+
+async fn request_id(mut request: Request, next: Next) -> Response {
+    let id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    request.headers_mut().insert(
+        "x-request-id",
+        HeaderValue::from_str(&id).expect("uuid is a valid header"),
+    );
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        "x-request-id",
+        HeaderValue::from_str(&id).expect("uuid is a valid header"),
+    );
+    response
 }
 
 async fn admin_overview(
@@ -412,8 +639,8 @@ async fn admin_tokens(
             "storage is unavailable",
         ));
     };
-    let rows = sqlx::query("SELECT token_id, name, scopes, role, enabled, expires_at, last_used_at, created_at, revoked_at FROM admin.token WHERE revoked_at IS NULL ORDER BY created_at DESC").fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token query failed"))?;
-    let tokens = rows.into_iter().map(|row| json!({"token_id": row.get::<String, _>("token_id"), "name": row.get::<String, _>("name"), "scopes": row.get::<serde_json::Value, _>("scopes"), "role": row.get::<String, _>("role"), "enabled": row.get::<bool, _>("enabled"), "expires_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at"), "last_used_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_used_at"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at")})).collect::<Vec<_>>();
+    let rows = sqlx::query("SELECT token_id, name, scopes, role, enabled, expires_at, last_used_at, created_at, revoked_at FROM admin.token ORDER BY created_at DESC").fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token query failed"))?;
+    let tokens = rows.into_iter().map(|row| json!({"token_id": row.get::<String, _>("token_id"), "name": row.get::<String, _>("name"), "prefix": "cgl_", "scopes": row.get::<serde_json::Value, _>("scopes"), "role": row.get::<String, _>("role"), "enabled": row.get::<bool, _>("enabled"), "expires_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at"), "last_used_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_used_at"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "revoked_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")})).collect::<Vec<_>>();
     Ok(Json(json!({"tokens": tokens})))
 }
 
@@ -437,6 +664,13 @@ async fn admin_create_token(
             "invalid token role",
         ));
     }
+    if request.name.trim().is_empty() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "name is required",
+        ));
+    }
     let Some(storage) = state.storage else {
         return Err(admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -446,9 +680,27 @@ async fn admin_create_token(
     };
     let token = format!("cgl_{}", uuid::Uuid::new_v4());
     let token_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO admin.token (token_id, user_id, name, token_hash, scopes, role) VALUES ($1, $2, $3, $4, $5, $6)").bind(&token_id).bind(&auth.user_id).bind(request.name).bind(hash_secret(&token)).bind(json!(request.scopes)).bind(role).execute(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token creation failed"))?;
+    let ttl_days = request.ttl_days.unwrap_or(90);
+    if !(1..=3650).contains(&ttl_days) {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "ttl_days must be between 1 and 3650",
+        ));
+    }
+    let expires_at = chrono::Utc::now() + chrono::Duration::days(ttl_days);
+    sqlx::query("INSERT INTO admin.token (token_id, user_id, name, token_hash, scopes, role, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)").bind(&token_id).bind(&auth.user_id).bind(&request.name).bind(hash_secret(&token)).bind(json!(request.scopes)).bind(role).bind(expires_at).execute(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token creation failed"))?;
+    write_audit(
+        &storage,
+        Some(&auth.user_id),
+        "token_create",
+        "admin.token",
+        &token_id,
+        "succeeded",
+    )
+    .await;
     Ok(Json(
-        json!({"token_id": token_id, "token": token, "role": role}),
+        json!({"token_id": token_id, "token": token, "name": request.name, "role": role, "prefix": "cgl_", "created_at": chrono::Utc::now(), "expires_at": expires_at}),
     ))
 }
 
@@ -467,8 +719,37 @@ async fn admin_revoke_token(
             "storage is unavailable",
         ));
     };
-    sqlx::query("UPDATE admin.token SET revoked_at = now(), enabled = false WHERE token_id = $1 AND revoked_at IS NULL").bind(token_id).execute(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token revocation failed"))?;
-    Ok(StatusCode::NO_CONTENT)
+    let result = sqlx::query("UPDATE admin.token SET revoked_at = now(), enabled = false WHERE token_id = $1 AND revoked_at IS NULL").bind(&token_id).execute(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "token revocation failed"))?;
+    if result.rows_affected() == 0 {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "token not found",
+        ));
+    }
+    write_audit(
+        &storage,
+        Some(&auth.user_id),
+        "token_revoke",
+        "admin.token",
+        &token_id,
+        "succeeded",
+    )
+    .await;
+    Ok(StatusCode::OK)
+}
+
+async fn admin_unavailable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "viewer")?;
+    Err(admin_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "E_UNAVAILABLE",
+        "this Center capability is unavailable",
+    ))
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -766,6 +1047,28 @@ fn hash_secret(secret: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn verify_password(password: &str, stored: &str) -> bool {
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    if let Ok(hash) = PasswordHash::new(stored) {
+        return Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok();
+    }
+    hash_secret(password) == stored
+}
+
+async fn write_audit(
+    storage: &PgStorage,
+    user_id: Option<&str>,
+    operation: &str,
+    resource: &str,
+    resource_id: &str,
+    result: &str,
+) {
+    let _ = sqlx::query("INSERT INTO admin.audit (audit_id, user_id, actor_type, actor_id, action, resource_type, resource_id, result, operation, resource, metadata) VALUES ($1, $2, 'admin', $2, $3, $4, $5, $6, $3, $4, '{}')")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(user_id).bind(operation).bind(resource).bind(resource_id).bind(result).execute(storage.pool()).await;
 }
 
 async fn broadcast_peers(state: &AppState) {
@@ -1281,6 +1584,7 @@ fn storage_error(error: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/admin", get(admin_html))
+        .route("/admin/{*path}", get(admin_page))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/ws/v1/client", get(websocket))
@@ -1315,8 +1619,37 @@ fn router(state: AppState) -> Router {
             "/api/v1/admin/tokens/{token_id}",
             delete(admin_revoke_token),
         )
+        .route("/api/v1/admin/tasks/{task_id}", get(admin_unavailable))
+        .route(
+            "/api/v1/admin/tasks/{task_id}/cancel",
+            post(admin_unavailable),
+        )
+        .route(
+            "/api/v1/admin/connections/{conn_id}/close",
+            post(admin_unavailable),
+        )
+        .route(
+            "/api/v1/admin/kb/{*path}",
+            get(admin_unavailable)
+                .post(admin_unavailable)
+                .put(admin_unavailable)
+                .delete(admin_unavailable),
+        )
+        .route(
+            "/api/v1/admin/clients",
+            get(admin_unavailable).post(admin_unavailable),
+        )
+        .route(
+            "/api/v1/admin/edge/{*path}",
+            get(admin_unavailable)
+                .post(admin_unavailable)
+                .put(admin_unavailable)
+                .delete(admin_unavailable),
+        )
+        .route("/api/v1/client/enroll", post(admin_unavailable))
         .route("/api/v1/kb/snapshot", get(snapshot).post(snapshot))
         .route("/api/v1/kb/delta", get(delta).post(delta))
+        .layer(middleware::from_fn(request_id))
         .with_state(state)
 }
 
@@ -1408,6 +1741,7 @@ async fn main() {
         client_id: center.security.client_id,
         client_secret: center.security.client_secret,
         outbox_inflight: Arc::new(Mutex::new(HashMap::new())),
+        login_attempts: Arc::new(Mutex::new(HashMap::new())),
     };
     start_outbox_worker(state.clone());
     axum::serve(listener, router(state))
@@ -1438,4 +1772,51 @@ fn load_config(environment: &str) -> (CenterConfig, String) {
     }
     let center = serde_yaml::from_str::<CenterConfig>(&yaml).expect("parse center config");
     (center, environment.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_verification_accepts_argon2_and_legacy_records() {
+        use argon2::{
+            Argon2, PasswordHasher,
+            password_hash::{SaltString, rand_core::OsRng},
+        };
+        let salt = SaltString::generate(&mut OsRng);
+        let hash = Argon2::default()
+            .hash_password(b"secret", &salt)
+            .unwrap()
+            .to_string();
+        assert!(verify_password("secret", &hash));
+        assert!(!verify_password("wrong", &hash));
+        assert!(verify_password("secret", &hash_secret("secret")));
+    }
+
+    #[test]
+    fn cookie_parser_handles_multiple_cookie_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_static("a=1; coglink_session=session-id; b=2"),
+        );
+        assert_eq!(
+            cookie_value(&headers, "coglink_session").as_deref(),
+            Some("session-id")
+        );
+    }
+
+    #[test]
+    fn role_inheritance_is_default_deny() {
+        let viewer = AdminAuth {
+            session_id: None,
+            user_id: "u".into(),
+            role: "viewer".into(),
+            csrf: String::new(),
+        };
+        assert!(require_role(&viewer, "viewer").is_ok());
+        assert!(require_role(&viewer, "operator").is_err());
+        assert!(require_role(&viewer, "admin").is_err());
+    }
 }

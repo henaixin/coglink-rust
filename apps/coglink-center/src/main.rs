@@ -349,6 +349,58 @@ fn valid_states(value: Option<&str>) -> Result<(), (StatusCode, Json<serde_json:
     Ok(())
 }
 
+fn parse_edge_purge_states(
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<String>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(value) = value else {
+        return Ok(vec!["active".to_owned()]);
+    };
+    let raw_states = match value {
+        serde_json::Value::Array(states) => states
+            .iter()
+            .map(|state| state.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>(),
+        serde_json::Value::String(states) => Some(
+            states
+                .split(',')
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    let Some(raw_states) = raw_states else {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "state must be an array of device states",
+        ));
+    };
+    if raw_states.is_empty() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "state must contain at least one device state",
+        ));
+    }
+    let valid = ["active", "disabled", "purged", "reset_required"];
+    let mut states = Vec::with_capacity(raw_states.len());
+    for state in raw_states {
+        let state = state.trim();
+        if !valid.contains(&state) {
+            return Err(admin_error(
+                StatusCode::BAD_REQUEST,
+                "E_INVALID_PARAMS",
+                "invalid device state",
+            ));
+        }
+        if !states.iter().any(|existing| existing == state) {
+            states.push(state.to_owned());
+        }
+    }
+    Ok(states)
+}
+
 fn valid_kb_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
@@ -1062,6 +1114,31 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
     )
 }
 
+fn render_kb_node_detail_page(value: &serde_json::Value) -> String {
+    let field = |name: &str| {
+        value
+            .get(name)
+            .map(|value| {
+                if let Some(value) = value.as_str() {
+                    value.to_owned()
+                } else {
+                    value.to_string()
+                }
+            })
+            .unwrap_or_default()
+    };
+    let node_id = html_escape(&field("node_id"));
+    let kind = html_escape(&field("kind"));
+    let name = html_escape(&field("name"));
+    let title = html_escape(&field("title"));
+    let content = html_escape(&field("content"));
+    let metadata = html_escape(&field("metadata"));
+    let enabled = html_escape(&field("enabled"));
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>知识库节点详情</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/kb/nodes\">节点列表</a></nav><h1>知识库节点详情</h1><dl><dt>节点 ID</dt><dd id=\"node-id\">{node_id}</dd><dt>类型</dt><dd>{kind}</dd><dt>名称</dt><dd id=\"node-name\">{name}</dd><dt>标题</dt><dd>{title}</dd><dt>启用</dt><dd>{enabled}</dd></dl><h2>内容</h2><pre id=\"node-content\">{content}</pre><h2>元数据</h2><pre id=\"node-metadata\">{metadata}</pre></main></body></html>"
+    )
+}
+
 async fn admin_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1155,6 +1232,9 @@ async fn admin_page(
         _ => Ok(json!({})),
     }
     .unwrap_or_else(|(_, Json(value))| json!({"error": value}));
+    if path.starts_with("kb/nodes/") {
+        return Html(render_kb_node_detail_page(&value)).into_response();
+    }
     Html(render_admin_page(&path, value)).into_response()
 }
 
@@ -2533,7 +2613,10 @@ async fn admin_edge_write(
             .as_ref()
             .and_then(|body| body.0.get("reason"))
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("")
+            .to_owned();
         let dry_run = body
             .as_ref()
             .and_then(|body| body.0.get("dry_run"))
@@ -2546,48 +2629,104 @@ async fn admin_edge_write(
                 "older_than_days must be positive",
             ));
         }
-        if reason.trim().is_empty() {
+        if reason.is_empty() {
             return Err(admin_error(
                 StatusCode::BAD_REQUEST,
                 "E_INVALID_PARAMS",
                 "reason is required",
             ));
         }
-        let state_filter = body.as_ref().and_then(|body| body.0.get("state"));
-        if state_filter.is_some_and(|value| {
-            value
-                .as_array()
-                .is_some_and(|states| !states.iter().any(|state| state.as_str() == Some("active")))
-        }) {
-            return Ok(Json(
-                json!({"purged": 0, "dry_run": dry_run, "devices": []}),
-            ));
-        }
-        let rows = sqlx::query("SELECT entity_id FROM forward.principal WHERE role = 'edge' AND purged_at IS NULL AND enabled = true AND last_seen_at IS NOT NULL AND last_seen_at < now() - ($1 || ' days')::interval")
-            .bind(older_than_days.to_string()).fetch_all(storage.pool()).await
-            .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "edge purge failed"))?;
-        let devices = rows
+        let states = parse_edge_purge_states(body.as_ref().and_then(|body| body.0.get("state")))?;
+        let include_purged = states.iter().any(|state| state == "purged");
+        let cursor_value = body.as_ref().and_then(|body| body.0.get("cursor"));
+        let cursor_text = match cursor_value {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| {
+                        admin_error(
+                            StatusCode::BAD_REQUEST,
+                            "E_INVALID_PARAMS",
+                            "cursor is invalid",
+                        )
+                    })?
+                    .to_owned(),
+            ),
+        };
+        let cursor = parse_cursor(cursor_text.as_deref())?;
+        let limit = match body.as_ref().and_then(|body| body.0.get("limit")) {
+            None => 50,
+            Some(value) => value.as_i64().ok_or_else(|| {
+                admin_error(
+                    StatusCode::BAD_REQUEST,
+                    "E_INVALID_PARAMS",
+                    "limit is invalid",
+                )
+            })?,
+        };
+        let limit = list_limit(Some(limit))?;
+        let state_expression = "CASE WHEN purged_at IS NOT NULL THEN 'purged' WHEN reenroll_required_at IS NOT NULL AND reenroll_required_at <= now() THEN 'reset_required' WHEN NOT enabled THEN 'disabled' ELSE 'active' END";
+        let query_sql = format!(
+            "SELECT entity_id, principal_id, created_at FROM forward.principal WHERE role = 'edge' AND ($1 OR purged_at IS NULL) AND ({state_expression}) = ANY(string_to_array($2, ',')) AND last_seen_at IS NOT NULL AND last_seen_at < now() - ($3 || ' days')::interval AND ($4::timestamptz IS NULL OR (created_at, principal_id) < ($4, $5)) ORDER BY created_at DESC, principal_id DESC LIMIT $6"
+        );
+        let rows = sqlx::query(&query_sql)
+            .bind(include_purged)
+            .bind(states.join(","))
+            .bind(older_than_days.to_string())
+            .bind(cursor.as_ref().map(|cursor| cursor.created_at))
+            .bind(cursor.as_ref().map(|cursor| cursor.id.as_str()))
+            .bind(limit + 1)
+            .fetch_all(storage.pool())
+            .await
+            .map_err(|_| {
+                admin_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "E_STORAGE",
+                    "edge purge failed",
+                )
+            })?;
+        let has_next = rows.len() > limit as usize;
+        let page_rows = rows.into_iter().take(limit as usize).collect::<Vec<_>>();
+        let devices = page_rows
             .iter()
             .map(|row| row.get::<String, _>("entity_id"))
             .collect::<Vec<_>>();
+        let next_cursor = has_next.then(|| {
+            page_rows.last().map(|row| {
+                make_key_cursor(
+                    "k",
+                    &row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                    row.get::<String, _>("principal_id").as_str(),
+                )
+            })
+        });
         if !dry_run {
             for device_id in &devices {
                 sqlx::query("UPDATE forward.principal SET enabled = false, purged_at = now(), purge_reason = $1 WHERE entity_id = $2 AND role = 'edge'")
-                    .bind(reason).bind(device_id).execute(storage.pool()).await
+                    .bind(&reason).bind(device_id).execute(storage.pool()).await
                     .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "edge purge failed"))?;
             }
         }
-        write_audit(
+        let request_id = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| valid_request_id(value))
+            .map(str::to_owned)
+            .unwrap_or_else(generate_request_id);
+        write_audit_detail(
             &storage,
             Some(&auth.user_id),
             "edge_purge",
             "admin.edge.device",
             "",
             "succeeded",
+            &request_id,
+            json!({"operation": "edge_purge", "target": "", "reason": reason, "candidate_count": devices.len(), "devices": devices.clone(), "state": states, "dry_run": dry_run, "request_id": request_id}),
         )
         .await;
         return Ok(Json(
-            json!({"purged": devices.len(), "dry_run": dry_run, "devices": devices}),
+            json!({"purged": devices.len(), "dry_run": dry_run, "devices": devices, "limit": limit, "next_cursor": next_cursor.flatten()}),
         ));
     }
     let Some((device_id, action)) = path.rsplit_once('/') else {
@@ -2602,6 +2741,20 @@ async fn admin_edge_write(
             StatusCode::NOT_FOUND,
             "E_NOT_FOUND",
             "edge admin path not found",
+        ));
+    }
+    let reason = body
+        .as_ref()
+        .and_then(|body| body.0.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned);
+    if action == "reset" && reason.is_none() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "reason is required",
         ));
     }
     let sql = if action == "reset" {
@@ -2627,7 +2780,13 @@ async fn admin_edge_write(
             "edge device not found",
         ));
     }
-    write_audit(
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_request_id(value))
+        .map(str::to_owned)
+        .unwrap_or_else(generate_request_id);
+    write_audit_detail(
         &storage,
         Some(&auth.user_id),
         if action == "reset" {
@@ -2638,6 +2797,8 @@ async fn admin_edge_write(
         "admin.edge.device",
         device_id,
         "succeeded",
+        &request_id,
+        json!({"operation": if action == "reset" { "edge_reset" } else { "edge_restore" }, "target": device_id, "reason": reason.unwrap_or_else(|| "ok".to_owned()), "request_id": request_id}),
     )
     .await;
     Ok(Json(
@@ -3524,13 +3685,16 @@ fn verify_password(password: &str, stored: &str) -> bool {
     hash_secret(password) == stored
 }
 
-async fn write_audit(
+#[allow(clippy::too_many_arguments)]
+async fn write_audit_detail(
     storage: &PgStorage,
     user_id: Option<&str>,
     operation: &str,
     resource: &str,
     resource_id: &str,
     result: &str,
+    request_id: &str,
+    detail: serde_json::Value,
 ) {
     let action = match operation {
         "login_succeeded" | "login_failed" => "admin.login",
@@ -3543,6 +3707,34 @@ async fn write_audit(
         "audit_query" => "admin.audit.query",
         value => value,
     };
+    let stored_result = match result {
+        "succeeded" => "ok",
+        "rejected" | "forbidden" => "error",
+        value => value,
+    };
+    let detail = redact_audit_value(detail);
+    let _ = sqlx::query("INSERT INTO admin.audit (audit_id, user_id, actor_type, actor_id, action, resource_type, resource_id, request_id, result, operation, resource, detail_json, metadata) VALUES ($1, $2, 'admin', $2, $3, $4, $5, $6, $7, $8, $4, $9, $9)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(action)
+        .bind(resource)
+        .bind(resource_id)
+        .bind(request_id)
+        .bind(stored_result)
+        .bind(operation)
+        .bind(detail)
+        .execute(storage.pool())
+        .await;
+}
+
+async fn write_audit(
+    storage: &PgStorage,
+    user_id: Option<&str>,
+    operation: &str,
+    resource: &str,
+    resource_id: &str,
+    result: &str,
+) {
     let request_id = uuid::Uuid::new_v4().to_string();
     let stored_result = match result {
         "succeeded" => "ok",
@@ -3550,8 +3742,17 @@ async fn write_audit(
         value => value,
     };
     let detail = json!({"operation": operation, "target": resource_id, "reason": stored_result, "request_id": request_id});
-    let _ = sqlx::query("INSERT INTO admin.audit (audit_id, user_id, actor_type, actor_id, action, resource_type, resource_id, request_id, result, operation, resource, detail_json, metadata) VALUES ($1, $2, 'admin', $2, $3, $4, $5, $6, $7, $8, $4, $9, $9)")
-        .bind(uuid::Uuid::new_v4().to_string()).bind(user_id).bind(action).bind(resource).bind(resource_id).bind(&request_id).bind(stored_result).bind(operation).bind(detail).execute(storage.pool()).await;
+    write_audit_detail(
+        storage,
+        user_id,
+        operation,
+        resource,
+        resource_id,
+        result,
+        &request_id,
+        detail,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4370,6 +4571,41 @@ mod tests {
         assert!(list_limit(Some(50)).is_ok());
         assert!(parse_cursor(Some("bad-cursor")).is_err());
         assert!(parse_cursor(Some("2027-01-02T00:00:00Z|task-1")).is_ok());
+    }
+
+    #[test]
+    fn edge_purge_states_default_to_active_and_reject_unknown_values() {
+        assert_eq!(
+            parse_edge_purge_states(None).unwrap(),
+            vec!["active".to_owned()]
+        );
+        assert_eq!(
+            parse_edge_purge_states(Some(&json!(["reset_required", "disabled"]))).unwrap(),
+            vec!["reset_required".to_owned(), "disabled".to_owned()]
+        );
+        assert_eq!(
+            parse_edge_purge_states(Some(&json!("active,disabled,active"))).unwrap(),
+            vec!["active".to_owned(), "disabled".to_owned()]
+        );
+        assert!(parse_edge_purge_states(Some(&json!(["bogus"]))).is_err());
+        assert!(parse_edge_purge_states(Some(&json!([]))).is_err());
+    }
+
+    #[test]
+    fn kb_node_detail_page_renders_escaped_node_content() {
+        let html = render_kb_node_detail_page(&json!({
+            "node_id": "node-1",
+            "kind": "document",
+            "name": "guide.md",
+            "title": "Guide",
+            "content": "<script>alert(1)</script>",
+            "metadata": {"revision": 2},
+            "enabled": true,
+        }));
+        assert!(html.contains("知识库节点详情"));
+        assert!(html.contains("guide.md"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use axum::{
     Json, Router,
+    body::{Body, to_bytes},
     extract::Request,
     extract::{
         Query, State, WebSocketUpgrade,
@@ -493,21 +494,31 @@ async fn admin_logout(
             })?;
     }
     let mut response = HeaderMap::new();
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"));
+    let secure_flag = if secure { "; Secure" } else { "" };
     response.insert(
         "set-cookie",
-        HeaderValue::from_static(
-            "coglink_admin_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-        ),
+        HeaderValue::from_str(&format!(
+            "coglink_admin_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_flag}"
+        ))
+        .expect("valid cookie"),
     );
     response.append(
         "set-cookie",
-        HeaderValue::from_static(
-            "coglink_admin_session_sig=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-        ),
+        HeaderValue::from_str(&format!(
+            "coglink_admin_session_sig=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_flag}"
+        ))
+        .expect("valid cookie"),
     );
     response.append(
         "set-cookie",
-        HeaderValue::from_static("coglink_admin_csrf=; SameSite=Lax; Path=/; Max-Age=0"),
+        HeaderValue::from_str(&format!(
+            "coglink_admin_csrf=; SameSite=Lax; Path=/; Max-Age=0{secure_flag}"
+        ))
+        .expect("valid cookie"),
     );
     if let Some(storage) = state.storage.clone() {
         write_audit(
@@ -568,7 +579,29 @@ async fn request_id(mut request: Request, next: Next) -> Response {
         "x-request-id",
         HeaderValue::from_str(&id).expect("uuid is a valid header"),
     );
-    let mut response = next.run(request).await;
+    let response = next.run(request).await;
+    let status = response.status();
+    let (mut parts, body) = response.into_parts();
+    if status.is_client_error() || status.is_server_error() {
+        let bytes = to_bytes(body, 1024 * 1024).await.unwrap_or_default();
+        let mut value = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| {
+            let message = String::from_utf8_lossy(&bytes).trim().to_owned();
+            let message = if message.is_empty() { status.canonical_reason().unwrap_or("request failed").to_owned() } else { message };
+            json!({"error": {"code": if status == StatusCode::NOT_FOUND { "E_NOT_FOUND" } else if status == StatusCode::METHOD_NOT_ALLOWED { "E_METHOD_NOT_ALLOWED" } else { "E_INVALID_PARAMS" }, "message": message, "source": "center", "retryable": status.is_server_error()}})
+        });
+        if let Some(error) = value
+            .get_mut("error")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            error.insert("request_id".into(), serde_json::Value::String(id.clone()));
+        }
+        parts.headers.remove("content-length");
+        parts
+            .headers
+            .insert("content-type", HeaderValue::from_static("application/json"));
+        return Response::from_parts(parts, Body::from(value.to_string()));
+    }
+    let mut response = Response::from_parts(parts, body);
     response.headers_mut().insert(
         "x-request-id",
         HeaderValue::from_str(&id).expect("uuid is a valid header"),

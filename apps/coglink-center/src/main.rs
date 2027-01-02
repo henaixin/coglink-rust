@@ -143,6 +143,13 @@ struct UpdateClientRequest {
     enabled: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CancelTaskRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateEnrollTokenRequest {
@@ -245,6 +252,8 @@ fn parse_cursor(
         let timestamp = cursor
             .get("created_at")
             .or_else(|| cursor.get("timestamp"))
+            .or_else(|| cursor.get("t"))
+            .or_else(|| cursor.get("k"))
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
                 admin_error(
@@ -256,6 +265,7 @@ fn parse_cursor(
         let id = cursor
             .get("task_id")
             .or_else(|| cursor.get("id"))
+            .or_else(|| cursor.get("i"))
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
                 admin_error(
@@ -289,7 +299,11 @@ fn parse_cursor(
 }
 
 fn make_cursor(created_at: &chrono::DateTime<chrono::Utc>, id: &str) -> String {
-    URL_SAFE_NO_PAD.encode(json!({"created_at": created_at.to_rfc3339(), "id": id}).to_string())
+    URL_SAFE_NO_PAD.encode(json!({"t": created_at.to_rfc3339(), "i": id}).to_string())
+}
+
+fn make_key_cursor(key: &str, created_at: &chrono::DateTime<chrono::Utc>, id: &str) -> String {
+    URL_SAFE_NO_PAD.encode(json!({key: created_at.to_rfc3339(), "i": id}).to_string())
 }
 
 fn valid_task_status(value: Option<&str>) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -876,6 +890,29 @@ fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn valid_request_id(value: &str) -> bool {
+    value.len() == 30
+        && value.starts_with("req-")
+        && value[4..].chars().all(|character| {
+            "0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghjkmnpqrstvwxyz".contains(character)
+        })
+}
+
+fn generate_request_id() -> String {
+    let mut bytes = [0u8; 16];
+    let timestamp = chrono::Utc::now().timestamp_millis() as u64;
+    bytes[..6].copy_from_slice(&timestamp.to_be_bytes()[2..]);
+    bytes[6..].copy_from_slice(uuid::Uuid::new_v4().as_bytes()[..10].as_ref());
+    let value = u128::from_be_bytes(bytes);
+    let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut encoded = String::with_capacity(26);
+    for index in 0..26 {
+        let shift = 125u32.saturating_sub(index * 5);
+        encoded.push(alphabet[((value >> shift) & 0x1f) as usize] as char);
+    }
+    format!("req-{encoded}")
+}
+
 fn render_admin_page(path: &str, value: serde_json::Value) -> String {
     let endpoint = match path {
         "tasks" => "/api/v1/admin/tasks".to_owned(),
@@ -937,7 +974,7 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
                 .get("task_id")
                 .map(|id| {
                     format!(
-                        "<button data-cancel=\"{}\">取消</button>",
+                        "<form data-cancel=\"{}\"><button type=\"submit\">取消</button></form>",
                         html_escape(id.as_str().unwrap_or_default())
                     )
                 })
@@ -946,7 +983,7 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
                     .get("conn_id")
                     .map(|id| {
                         format!(
-                            "<button data-close=\"{}\">关闭</button>",
+                            "<form data-close=\"{}\"><button type=\"submit\">关闭</button></form>",
                             html_escape(id.as_str().unwrap_or_default())
                         )
                     })
@@ -960,10 +997,28 @@ fn render_admin_page(path: &str, value: serde_json::Value) -> String {
         "clients" => {
             "<form id=\"create-client\"><label>名称 <input name=\"name\" required></label><label>有效小时 <input name=\"ttl_hours\" type=\"number\" value=\"24\" min=\"1\"></label><button>创建客户端激活码</button></form>"
         }
+        value if value.starts_with("tasks/") => {
+            "<form data-detail-action=\"task\"><button type=\"submit\">取消任务</button></form>"
+        }
+        value if value.starts_with("clients/") => {
+            "<form id=\"edit-client\"><label>名称 <input name=\"name\"></label><button type=\"submit\">保存</button></form><form id=\"delete-client\"><button type=\"submit\">删除客户端</button></form>"
+        }
+        "kb" => {
+            "<form id=\"kb-draft\"><label>路径 <input name=\"path\" required></label><textarea name=\"content\"></textarea><button>保存草稿</button></form><form id=\"kb-submit\"><input name=\"path\" placeholder=\"提交路径\"><button>提交审核</button></form>"
+        }
+        "tokens" => {
+            "<form id=\"create-token\"><input name=\"name\" required><select name=\"role\"><option>viewer</option><option>operator</option><option>admin</option></select><button>创建令牌</button></form>"
+        }
+        "devices" => {
+            "<form id=\"device-filter\"><label>状态 <input name=\"state\" value=\"active\"></label><button>筛选</button></form><form id=\"device-purge\"><button>清理设备</button></form>"
+        }
+        "audit" => {
+            "<form id=\"audit-filter\"><input name=\"action\" placeholder=\"action\"><input name=\"result\" placeholder=\"result\"><button>筛选审计</button></form>"
+        }
         _ => "",
     };
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url){{const r=await fetch(url,{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body:'{{}}'}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>action('/api/v1/admin/tasks/'+b.dataset.cancel+'/cancel'));document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>action('/api/v1/admin/connections/'+b.dataset.close+'/close'));const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);const r=await fetch('/api/v1/admin/clients',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf}},body:JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}})}});document.querySelector('#error').textContent=await r.text();if(r.ok)location.reload()}}</script></main></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url,method='POST',body='{{}}'){{const r=await fetch(url,{{method,headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('form[data-cancel]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/tasks/'+f.dataset.cancel+'/cancel')}});document.querySelectorAll('form[data-close]').forEach(f=>f.onsubmit=e=>{{e.preventDefault();action('/api/v1/admin/connections/'+f.dataset.close+'/close')}});const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);await action('/api/v1/admin/clients','POST',JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}}))}};const deleteForm=document.querySelector('#delete-client');if(deleteForm)deleteForm.onsubmit=e=>{{e.preventDefault();action(endpoint,'DELETE')}};const editForm=document.querySelector('#edit-client');if(editForm)editForm.onsubmit=e=>{{e.preventDefault();const f=new FormData(editForm);action(endpoint,'PUT',JSON.stringify({{name:f.get('name')}}))}};const draft=document.querySelector('#kb-draft');if(draft)draft.onsubmit=e=>{{e.preventDefault();const f=new FormData(draft);action('/api/v1/admin/kb/draft/files','POST',JSON.stringify({{path:f.get('path'),content:f.get('content'),expected_revision:1}}))}};const submit=document.querySelector('#kb-submit');if(submit)submit.onsubmit=e=>{{e.preventDefault();const f=new FormData(submit);action('/api/v1/admin/kb/submissions','POST',JSON.stringify({{path:f.get('path'),status:'pending'}}))}};</script></main></body></html>",
         html_escape(path),
         endpoint
     )
@@ -1049,9 +1104,9 @@ async fn request_id(mut request: Request, next: Next) -> Response {
         .headers()
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
+        .filter(|value| valid_request_id(value))
         .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(generate_request_id);
     request.headers_mut().insert(
         "x-request-id",
         HeaderValue::from_str(&id).expect("uuid is a valid header"),
@@ -1087,6 +1142,10 @@ async fn request_id(mut request: Request, next: Next) -> Response {
         parts
             .headers
             .insert("content-type", HeaderValue::from_static("application/json"));
+        parts.headers.insert(
+            "x-request-id",
+            HeaderValue::from_str(&id).expect("request id is a valid header"),
+        );
         return Response::from_parts(parts, Body::from(value.to_string()));
     }
     let mut response = Response::from_parts(parts, body);
@@ -1181,7 +1240,7 @@ async fn admin_tasks(
             "task count failed",
         )
     })?;
-    let rows = sqlx::query("SELECT task_id, principal_id, device_id, client_id, request_id, conn_id, action, status, input, result, outcome, error_code, exit_code, deadline_at, finished_at, cancel_requested_at, dispatched_at, started_at, last_progress_at, created_at, updated_at FROM forward.task WHERE ($1::text IS NULL OR status = $1) AND ($2::timestamptz IS NULL OR (created_at, task_id) < ($2, $3)) ORDER BY created_at DESC, task_id DESC LIMIT $4")
+    let rows = sqlx::query("SELECT task_id, device_id, request_id, conn_id, action, status, outcome, error_code, duration_ms, exit_code, created_at, updated_at, finished_at FROM forward.task WHERE ($1::text IS NULL OR status = $1) AND ($2::timestamptz IS NULL OR (created_at, task_id) < ($2, $3)) ORDER BY created_at DESC, task_id DESC LIMIT $4")
         .bind(query.status.as_deref())
         .bind(cursor.as_ref().map(|cursor| cursor.created_at))
         .bind(cursor.as_ref().map(|cursor| cursor.id.as_str()))
@@ -1195,28 +1254,18 @@ async fn admin_tasks(
         .map(|row| {
             json!({
                 "task_id": row.get::<String, _>("task_id"),
-                "principal_id": row.get::<String, _>("principal_id"),
                 "device_id": row.get::<Option<String>, _>("device_id"),
-                "client_id": row.get::<Option<String>, _>("client_id"),
                 "request_id": row.get::<Option<String>, _>("request_id"),
                 "conn_id": row.get::<Option<String>, _>("conn_id"),
                 "action": row.get::<String, _>("action"),
                 "status": row.get::<String, _>("status"),
-                "input": row.get::<serde_json::Value, _>("input"),
-                "params": row.get::<serde_json::Value, _>("input"),
-                "result": row.get::<Option<serde_json::Value>, _>("result"),
                 "outcome": row.get::<Option<String>, _>("outcome"),
                 "error_code": row.get::<Option<String>, _>("error_code"),
+                "duration_ms": row.get::<Option<i32>, _>("duration_ms"),
                 "exit_code": row.get::<Option<i32>, _>("exit_code"),
-                "deadline_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("deadline_at"),
-                "expires_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("deadline_at"),
-                "finished_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("finished_at"),
-                "cancel_requested_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("cancel_requested_at"),
-                "dispatched_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("dispatched_at"),
-                "started_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("started_at"),
-                "last_progress_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_progress_at"),
                 "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
-                "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")
+                "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
+                "finished_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("finished_at")
             })
         })
         .collect::<Vec<_>>();
@@ -1271,20 +1320,20 @@ async fn admin_task_detail(
         .into_iter()
         .map(|output| json!({"output_id": output.get::<String, _>("output_id"), "stream": output.get::<String, _>("stream"), "content": redact_sensitive_value(json!(output.get::<String, _>("content"))), "sequence": output.get::<i64, _>("sequence"), "size": output.get::<i64, _>("size"), "created_at": output.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}))
         .collect::<Vec<_>>();
+    let output = outputs.first().map(|output| json!({"head": output.get("content").cloned().unwrap_or(serde_json::Value::Null), "tail": output.get("content").cloned().unwrap_or(serde_json::Value::Null), "md5": serde_json::Value::Null, "size": output.get("size").cloned().unwrap_or(json!(0))})).unwrap_or_else(|| json!({"head": "", "tail": "", "md5": null, "size": 0}));
     Ok(Json(json!({
-        "task_id": row.get::<String, _>("task_id"), "principal_id": row.get::<String, _>("principal_id"),
+        "task_id": row.get::<String, _>("task_id"),
         "request_id": row.get::<Option<String>, _>("request_id"), "client_id": row.get::<Option<String>, _>("client_id"),
         "device_id": row.get::<Option<String>, _>("device_id"), "conn_id": row.get::<Option<String>, _>("conn_id"),
-        "action": row.get::<String, _>("action"), "input": redact_sensitive_value(row.get::<serde_json::Value, _>("input")),
-        "params": redact_sensitive_value(row.get::<serde_json::Value, _>("input")),
+        "action": row.get::<String, _>("action"),
         "status": row.get::<String, _>("status"), "outcome": row.get::<Option<String>, _>("outcome"),
-        "result": row.get::<Option<serde_json::Value>, _>("result").map(redact_sensitive_value), "error_code": row.get::<Option<String>, _>("error_code"),
+        "code": row.get::<Option<String>, _>("error_code"), "error_code": row.get::<Option<String>, _>("error_code"),
         "error": row.get::<Option<serde_json::Value>, _>("error_json").map(redact_sensitive_value), "error_json": row.get::<Option<serde_json::Value>, _>("error_json").map(redact_sensitive_value), "exit_code": row.get::<Option<i32>, _>("exit_code"),
         "duration_ms": row.get::<Option<i32>, _>("duration_ms"), "deadline_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("deadline_at"),
         "cancel_requested_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("cancel_requested_at"),
         "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
         "finished_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("finished_at"),
-        "events": events, "outputs": outputs
+        "output": output, "events": events
     })))
 }
 
@@ -1292,6 +1341,7 @@ async fn admin_cancel_task(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(task_id): Path<String>,
+    body: Option<Json<CancelTaskRequest>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     require_role(&auth, "operator")?;
@@ -1303,6 +1353,16 @@ async fn admin_cancel_task(
             "storage is unavailable",
         ));
     };
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let reason = body
+        .and_then(|body| body.0.reason)
+        .unwrap_or_else(|| "task cancellation requested".to_owned());
+    let source_ip = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok());
     let idempotency = headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -1325,13 +1385,16 @@ async fn admin_cancel_task(
                 )
             })?;
     let Some(existing) = existing else {
-        write_audit(
+        write_audit_context(
             &storage,
             Some(&auth.user_id),
             "task_cancel",
             "forward.task",
             &task_id,
             "rejected",
+            request_id,
+            &reason,
+            source_ip,
         )
         .await;
         return Err(admin_error(
@@ -1356,13 +1419,16 @@ async fn admin_cancel_task(
     ]
     .contains(&current_status.as_str())
     {
-        write_audit(
+        write_audit_context(
             &storage,
             Some(&auth.user_id),
             "task_cancel",
             "forward.task",
             &task_id,
             "rejected",
+            request_id,
+            &reason,
+            source_ip,
         )
         .await;
         return Err(admin_error(
@@ -1375,13 +1441,16 @@ async fn admin_cancel_task(
         .bind(&task_id).fetch_optional(storage.pool()).await
         .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "task cancellation failed"))?;
     let Some(row) = row else {
-        write_audit(
+        write_audit_context(
             &storage,
             Some(&auth.user_id),
             "task_cancel",
             "forward.task",
             &task_id,
             "rejected",
+            request_id,
+            &reason,
+            source_ip,
         )
         .await;
         return Err(admin_error(
@@ -1390,13 +1459,16 @@ async fn admin_cancel_task(
             "task cancellation raced with completion",
         ));
     };
-    write_audit(
+    write_audit_context(
         &storage,
         Some(&auth.user_id),
         "task_cancel",
         "forward.task",
         &task_id,
         "succeeded",
+        request_id,
+        &reason,
+        source_ip,
     )
     .await;
     let response = json!({"task_id": row.get::<String, _>("task_id"), "status": row.get::<String, _>("status"), "cancelled": true, "cancel_requested_at": row.get::<chrono::DateTime<chrono::Utc>, _>("cancel_requested_at"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")});
@@ -1502,7 +1574,8 @@ async fn admin_devices(
     }).collect::<Vec<_>>();
     let next_cursor = has_next.then(|| {
         devices.last().and_then(|device| {
-            Some(make_cursor(
+            Some(make_key_cursor(
+                "k",
                 &chrono::DateTime::parse_from_rfc3339(device.get("created_at")?.as_str()?)
                     .ok()?
                     .with_timezone(&chrono::Utc),
@@ -2924,6 +2997,33 @@ async fn write_audit(
     let detail = json!({"operation": operation, "target": resource_id, "reason": stored_result, "request_id": request_id});
     let _ = sqlx::query("INSERT INTO admin.audit (audit_id, user_id, actor_type, actor_id, action, resource_type, resource_id, request_id, result, operation, resource, detail_json, metadata) VALUES ($1, $2, 'admin', $2, $3, $4, $5, $6, $7, $8, $4, $9, $9)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(user_id).bind(action).bind(resource).bind(resource_id).bind(&request_id).bind(stored_result).bind(operation).bind(detail).execute(storage.pool()).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_audit_context(
+    storage: &PgStorage,
+    user_id: Option<&str>,
+    operation: &str,
+    resource: &str,
+    resource_id: &str,
+    result: &str,
+    request_id: &str,
+    reason: &str,
+    source_ip: Option<&str>,
+) {
+    let action = match operation {
+        "task_cancel" => "admin.task.cancel",
+        "connection_close" => "admin.connection.close",
+        value => value,
+    };
+    let stored_result = match result {
+        "succeeded" => "ok",
+        "rejected" | "forbidden" => "error",
+        value => value,
+    };
+    let detail = json!({"operation": operation, "target": resource_id, "reason": reason, "source_ip": source_ip, "request_id": request_id});
+    let _ = sqlx::query("INSERT INTO admin.audit (audit_id, user_id, actor_type, actor_id, action, resource_type, resource_id, request_id, ip, result, operation, resource, detail_json, metadata) VALUES ($1, $2, 'admin', $2, $3, $4, $5, $6, $7, $8, $9, $4, $10, $10)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(user_id).bind(action).bind(resource).bind(resource_id).bind(request_id).bind(source_ip).bind(stored_result).bind(operation).bind(detail).execute(storage.pool()).await;
 }
 
 async fn broadcast_peers(state: &AppState) {

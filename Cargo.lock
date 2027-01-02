@@ -995,6 +995,8 @@ dependencies = [
  "coglink-protocol",
  "coglink-storage-pg",
  "futures-util",
+ "hex",
+ "hmac 0.12.1",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS admin.token (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_at TIMESTAMPTZ
 );
+ALTER TABLE admin.token ADD COLUMN IF NOT EXISTS token_prefix TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS admin.audit (
     audit_id TEXT PRIMARY KEY,
     user_id TEXT,

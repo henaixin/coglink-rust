@@ -9,10 +9,13 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     middleware,
     middleware::Next,
-    response::{Html, Response},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use coglink_config::{CenterConfig, ConfigDocument, RuntimeConfig};
 use coglink_kb_center::CenterKnowledge;
 use coglink_protocol::ws::{
@@ -131,6 +134,47 @@ struct ClientEnrollRequest {
     name: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateClientRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateEnrollTokenRequest {
+    batch: String,
+    #[serde(default = "default_enroll_uses")]
+    max_uses: i32,
+    #[serde(default = "default_enroll_days")]
+    expires_days: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminKbWriteRequest {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<i64>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+fn default_enroll_uses() -> i32 {
+    1000
+}
+fn default_enroll_days() -> i64 {
+    365
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct AdminListQuery {
@@ -181,14 +225,48 @@ fn parse_cursor(
     let Some(value) = value else {
         return Ok(None);
     };
-    let Some((timestamp, id)) = value.split_once('|') else {
-        return Err(admin_error(
-            StatusCode::BAD_REQUEST,
-            "E_INVALID_PARAMS",
-            "cursor is invalid",
-        ));
+    let (timestamp, id) = if let Some((timestamp, id)) = value.split_once('|') {
+        (timestamp.to_owned(), id.to_owned())
+    } else {
+        let decoded = URL_SAFE_NO_PAD.decode(value).map_err(|_| {
+            admin_error(
+                StatusCode::BAD_REQUEST,
+                "E_INVALID_PARAMS",
+                "cursor is invalid",
+            )
+        })?;
+        let cursor: serde_json::Value = serde_json::from_slice(&decoded).map_err(|_| {
+            admin_error(
+                StatusCode::BAD_REQUEST,
+                "E_INVALID_PARAMS",
+                "cursor is invalid",
+            )
+        })?;
+        let timestamp = cursor
+            .get("created_at")
+            .or_else(|| cursor.get("timestamp"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                admin_error(
+                    StatusCode::BAD_REQUEST,
+                    "E_INVALID_PARAMS",
+                    "cursor is invalid",
+                )
+            })?;
+        let id = cursor
+            .get("task_id")
+            .or_else(|| cursor.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                admin_error(
+                    StatusCode::BAD_REQUEST,
+                    "E_INVALID_PARAMS",
+                    "cursor is invalid",
+                )
+            })?;
+        (timestamp.to_owned(), id.to_owned())
     };
-    let created_at = chrono::DateTime::parse_from_rfc3339(timestamp)
+    let created_at = chrono::DateTime::parse_from_rfc3339(&timestamp.replace(' ', "+"))
         .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
         .map_err(|_| {
             admin_error(
@@ -211,7 +289,7 @@ fn parse_cursor(
 }
 
 fn make_cursor(created_at: &chrono::DateTime<chrono::Utc>, id: &str) -> String {
-    format!("{}|{id}", created_at.to_rfc3339())
+    URL_SAFE_NO_PAD.encode(json!({"created_at": created_at.to_rfc3339(), "id": id}).to_string())
 }
 
 fn valid_task_status(value: Option<&str>) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -251,25 +329,54 @@ fn valid_states(value: Option<&str>) -> Result<(), (StatusCode, Json<serde_json:
     Ok(())
 }
 
-fn redact_audit_value(value: serde_json::Value) -> serde_json::Value {
+fn redact_sensitive_value(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(object) => serde_json::Value::Object(
             object
                 .into_iter()
-                .filter(|(key, _)| {
-                    let key = key.to_ascii_lowercase();
-                    !["secret", "token", "password", "private_key", "ca_pem"]
+                .map(|(original_key, value)| {
+                    let key = original_key.to_ascii_lowercase();
+                    let sensitive_key = ["secret", "token", "password", "private_key", "ca_pem"]
                         .iter()
-                        .any(|blocked| key.contains(blocked))
+                        .any(|blocked| key.contains(blocked));
+                    (
+                        original_key,
+                        if sensitive_key {
+                            json!("******")
+                        } else {
+                            redact_sensitive_value(value)
+                        },
+                    )
                 })
-                .map(|(key, value)| (key, redact_audit_value(value)))
                 .collect(),
         ),
         serde_json::Value::Array(values) => {
-            serde_json::Value::Array(values.into_iter().map(redact_audit_value).collect())
+            serde_json::Value::Array(values.into_iter().map(redact_sensitive_value).collect())
+        }
+        serde_json::Value::String(value) => {
+            let lower = value.to_ascii_lowercase();
+            if [
+                "password",
+                "token",
+                "bearer ",
+                "secret",
+                "private key",
+                "ca_pem",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+            {
+                json!("******")
+            } else {
+                serde_json::Value::String(value)
+            }
         }
         value => value,
     }
+}
+
+fn redact_audit_value(value: serde_json::Value) -> serde_json::Value {
+    redact_sensitive_value(value)
 }
 
 fn admin_error(
@@ -707,14 +814,27 @@ async fn admin_me(
     ))
 }
 
-async fn admin_html() -> Html<&'static str> {
-    Html(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Coglink Center</title></head><body><main><h1>Coglink Center</h1><p><a href=\"/admin/login\">Sign in</a> to manage this Center.</p></main></body></html>",
-    )
+async fn admin_root(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if admin_auth(&state, &headers).await.is_err() {
+        return Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header("location", "/admin/login")
+            .body(Body::empty())
+            .expect("valid redirect");
+    }
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header("location", "/admin/overview")
+        .body(Body::empty())
+        .expect("valid redirect")
+}
+
+fn render_login_page() -> Html<String> {
+    Html("<!doctype html><html><head><meta charset=\"utf-8\"><title>Center 登录</title></head><body><main><h1>Center 登录</h1><form id=\"login\" method=\"post\" action=\"/admin/login\"><label>用户名 <input name=\"username\" required></label><label>密码 <input name=\"password\" type=\"password\" required></label><input name=\"next\" type=\"hidden\" value=\"/admin/overview\"><button type=\"submit\">登录</button></form><output id=\"error\"></output></main></body></html>".to_owned())
 }
 
 async fn admin_login_page() -> Html<String> {
-    admin_page(Path("login".to_owned())).await
+    render_login_page()
 }
 
 async fn admin_login_form(
@@ -747,43 +867,181 @@ async fn admin_login_form(
     Ok(response)
 }
 
-async fn admin_page(axum::extract::Path(path): axum::extract::Path<String>) -> Html<String> {
-    let title = if path == "login" {
-        "Login"
-    } else {
-        "Center Admin"
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn render_admin_page(path: &str, value: serde_json::Value) -> String {
+    let endpoint = match path {
+        "tasks" => "/api/v1/admin/tasks".to_owned(),
+        "devices" => "/api/v1/admin/devices".to_owned(),
+        "connections" => "/api/v1/admin/connections".to_owned(),
+        "tokens" => "/api/v1/admin/tokens".to_owned(),
+        "audit" => "/api/v1/admin/audit".to_owned(),
+        "overview" => "/api/v1/admin/overview".to_owned(),
+        "clients" => "/api/v1/admin/clients".to_owned(),
+        "kb" => "/api/v1/admin/kb/draft".to_owned(),
+        value if value.starts_with("tasks/") || value.starts_with("clients/") => {
+            format!("/api/v1/admin/{value}")
+        }
+        _ => String::new(),
     };
-    let body = if path == "login" {
-        "<form id=\"login\"><label>Username <input name=\"username\" required></label><label>Password <input type=\"password\" name=\"password\" required></label><button type=\"submit\">Sign in</button><output id=\"error\"></output></form><script>document.querySelector('#login').addEventListener('submit',async(e)=>{e.preventDefault();const f=new FormData(e.target);const r=await fetch('/api/v1/admin/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:f.get('username'),password:f.get('password')})});if(r.ok){location.href='/admin/overview'}else{document.querySelector('#error').textContent=await r.text()}})</script>".to_string()
+    let rows = if let Some(task) = value.get("task") {
+        vec![task.clone()]
+    } else if let Some(array) = value.as_array() {
+        array.clone()
+    } else if let Some(array) = value
+        .as_object()
+        .and_then(|object| object.values().find(|value| value.is_array()))
+        .and_then(serde_json::Value::as_array)
+    {
+        array.clone()
     } else {
-        let endpoint = match path.as_str() {
-            "tasks" => "/api/v1/admin/tasks".to_owned(),
-            "devices" => "/api/v1/admin/devices".to_owned(),
-            "connections" => "/api/v1/admin/connections".to_owned(),
-            "tokens" => "/api/v1/admin/tokens".to_owned(),
-            "audit" => "/api/v1/admin/audit".to_owned(),
-            "overview" => "/api/v1/admin/overview".to_owned(),
-            "clients" => "/api/v1/admin/clients".to_owned(),
-            "kb" => "/api/v1/admin/kb/draft".to_owned(),
-            value if value.starts_with("tasks/") => format!("/api/v1/admin/{value}"),
-            value if value.starts_with("clients/") => format!("/api/v1/admin/{value}"),
-            _ => "".to_owned(),
-        };
-        let controls = match path.as_str() {
-            "tasks" => "<p>Use a task row action to request cancellation.</p>",
-            "connections" => "<p>Use a connection row action to close a live connection.</p>",
-            "clients" => {
-                "<form id=\"create-client\"><label>Name <input name=\"name\" required></label><label>TTL hours <input name=\"ttl_hours\" type=\"number\" value=\"24\" min=\"1\"></label><button>Create client activation</button></form>"
-            }
-            _ => "",
-        };
-        format!(
-            "<nav><a href=\"/admin/overview\">Overview</a> <a href=\"/admin/tasks\">Tasks</a> <a href=\"/admin/devices\">Devices</a> <a href=\"/admin/clients\">Clients</a> <a href=\"/admin/connections\">Connections</a> <a href=\"/admin/kb\">Knowledge base</a> <a href=\"/admin/tokens\">Tokens</a> <a href=\"/admin/audit\">Audit</a></nav><h2>{path}</h2>{controls}<table><thead id=\"admin-head\"></thead><tbody id=\"admin-data\"></tbody></table><pre id=\"error\"></pre><script>const endpoint='{endpoint}';const text=v=>typeof v==='object'&&v!==null?JSON.stringify(v):String(v??'');const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function request(url,options={{}}){{options.headers=Object.assign({{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},options.headers||{{}});const r=await fetch(url,options);const v=await r.json();if(!r.ok)throw v;return v}}async function load(){{const r=await fetch(endpoint);const v=await r.json();if(!r.ok)throw v;const rows=v.task?[v.task]:(Array.isArray(v)?v:(Object.values(v).find(Array.isArray)||[v]));const keys=rows.length?Object.keys(rows[0]):[];document.querySelector('#admin-head').innerHTML=keys.map(k=>'<th>'+k+'</th>').join('')+'<th>Actions</th>';document.querySelector('#admin-data').innerHTML=rows.map(row=>'<tr>'+keys.map(k=>'<td>'+text(row[k])+'</td>').join('')+'<td>'+ (row.task_id?'<button data-cancel=\"'+row.task_id+'\">Cancel</button>':'') + (row.conn_id?'<button data-close=\"'+row.conn_id+'\">Close</button>':'') +'</td></tr>').join('')||'<tr><td colspan=\"1\">No records</td></tr>';document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{{try{{await request('/api/v1/admin/tasks/'+b.dataset.cancel+'/cancel',{{method:'POST',body:'{{}}'}});await load()}}catch(e){{document.querySelector('#error').textContent=text(e)}}}});document.querySelectorAll('[data-close]').forEach(b=>b.onclick=async()=>{{try{{await request('/api/v1/admin/connections/'+b.dataset.close+'/close',{{method:'POST',body:'{{}}'}});await load()}}catch(e){{document.querySelector('#error').textContent=text(e)}}}})}}load().catch(e=>document.querySelector('#error').textContent=text(e));const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);try{{const v=await request('/api/v1/admin/clients',{{method:'POST',body:JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}})}});document.querySelector('#error').textContent=text(v);await load()}}catch(error){{document.querySelector('#error').textContent=text(error)}}}}</script>"
+        vec![value]
+    };
+    let keys = rows
+        .first()
+        .and_then(serde_json::Value::as_object)
+        .map(|object| object.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let head = keys
+        .iter()
+        .map(|key| format!("<th>{}</th>", html_escape(key)))
+        .collect::<String>();
+    let body = rows
+        .iter()
+        .map(|row| {
+            let cells = keys
+                .iter()
+                .map(|key| {
+                    format!(
+                        "<td>{}</td>",
+                        html_escape(
+                            &row.get(key)
+                                .map(|value| if value.is_string() {
+                                    value.as_str().unwrap_or_default().to_owned()
+                                } else {
+                                    value.to_string()
+                                })
+                                .unwrap_or_default()
+                        )
+                    )
+                })
+                .collect::<String>();
+            let actions = row
+                .get("task_id")
+                .map(|id| {
+                    format!(
+                        "<button data-cancel=\"{}\">取消</button>",
+                        html_escape(id.as_str().unwrap_or_default())
+                    )
+                })
+                .unwrap_or_default()
+                + &row
+                    .get("conn_id")
+                    .map(|id| {
+                        format!(
+                            "<button data-close=\"{}\">关闭</button>",
+                            html_escape(id.as_str().unwrap_or_default())
+                        )
+                    })
+                    .unwrap_or_default();
+            format!("<tr>{cells}<td>{actions}</td></tr>")
+        })
+        .collect::<String>();
+    let controls = match path {
+        "tasks" => "<p>任务管理</p>",
+        "connections" => "<p>连接管理</p>",
+        "clients" => {
+            "<form id=\"create-client\"><label>名称 <input name=\"name\" required></label><label>有效小时 <input name=\"ttl_hours\" type=\"number\" value=\"24\" min=\"1\"></label><button>创建客户端激活码</button></form>"
+        }
+        _ => "",
+    };
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Center Admin</title></head><body><main><nav><a href=\"/admin/overview\">总览</a> <a href=\"/admin/tasks\">任务</a> <a href=\"/admin/devices\">设备</a> <a href=\"/admin/clients\">Client</a> <a href=\"/admin/connections\">连接</a> <a href=\"/admin/kb\">知识库</a> <a href=\"/admin/tokens\">令牌</a> <a href=\"/admin/audit\">审计</a></nav><h1>{}</h1>{controls}<table><thead><tr>{head}<th>操作</th></tr></thead><tbody>{body}</tbody></table><pre id=\"error\"></pre><script>const endpoint='{}';const csrf=decodeURIComponent((document.cookie.match(/(?:^|; )coglink_admin_csrf=([^;]*)/)||[])[1]||'');async function action(url){{const r=await fetch(url,{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}},body:'{{}}'}});if(!r.ok)document.querySelector('#error').textContent=await r.text();else location.reload()}}document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>action('/api/v1/admin/tasks/'+b.dataset.cancel+'/cancel'));document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>action('/api/v1/admin/connections/'+b.dataset.close+'/close'));const form=document.querySelector('#create-client');if(form)form.onsubmit=async e=>{{e.preventDefault();const f=new FormData(form);const r=await fetch('/api/v1/admin/clients',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf}},body:JSON.stringify({{name:f.get('name'),ttl_hours:Number(f.get('ttl_hours'))}})}});document.querySelector('#error').textContent=await r.text();if(r.ok)location.reload()}}</script></main></body></html>",
+        html_escape(path),
+        endpoint
+    )
+}
+
+async fn admin_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    if admin_auth(&state, &headers).await.is_err() {
+        return Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header("location", "/admin/login")
+            .body(Body::empty())
+            .expect("valid redirect");
+    }
+    let value = match path.as_str() {
+        "tasks" => admin_tasks(
+            State(state.clone()),
+            headers.clone(),
+            Query(AdminListQuery::default()),
         )
-    };
-    Html(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><h1>{title}</h1>{body}</main></body></html>"
-    ))
+        .await
+        .map(|Json(value)| value),
+        "devices" => admin_devices(
+            State(state.clone()),
+            headers.clone(),
+            Query(AdminListQuery::default()),
+        )
+        .await
+        .map(|Json(value)| value),
+        "connections" => admin_connections(State(state.clone()), headers.clone())
+            .await
+            .map(|Json(value)| value),
+        "clients" => admin_clients(
+            State(state.clone()),
+            headers.clone(),
+            Query(AdminListQuery::default()),
+        )
+        .await
+        .map(|Json(value)| value),
+        "audit" => admin_audit(
+            State(state.clone()),
+            headers.clone(),
+            Query(AdminListQuery::default()),
+        )
+        .await
+        .map(|Json(value)| value),
+        "overview" => admin_overview(State(state.clone()), headers.clone())
+            .await
+            .map(|Json(value)| value),
+        "kb" => admin_kb(
+            State(state.clone()),
+            headers.clone(),
+            Path("draft".to_owned()),
+            Query(HashMap::new()),
+        )
+        .await
+        .map(|Json(value)| value),
+        value if value.starts_with("tasks/") => admin_task_detail(
+            State(state.clone()),
+            headers.clone(),
+            Path(value.trim_start_matches("tasks/").to_owned()),
+        )
+        .await
+        .map(|Json(value)| value),
+        value if value.starts_with("clients/") => admin_client_detail(
+            State(state.clone()),
+            headers.clone(),
+            Path(value.trim_start_matches("clients/").to_owned()),
+        )
+        .await
+        .map(|Json(value)| value),
+        _ => Ok(json!({})),
+    }
+    .unwrap_or_else(|(_, Json(value))| json!({"error": value}));
+    Html(render_admin_page(&path, value)).into_response()
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response {
@@ -845,7 +1103,7 @@ async fn admin_overview(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
     require_role(&auth, "viewer")?;
-    let Some(storage) = state.storage else {
+    let Some(storage) = state.storage.as_ref() else {
         return Err(admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "E_UNAVAILABLE",
@@ -862,6 +1120,14 @@ async fn admin_overview(
                 "overview query failed",
             )
         })?;
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM forward.task WHERE status IN ('pending', 'dispatched', 'running')",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap_or_default();
+    let failed: i64 = sqlx::query_scalar("SELECT count(*) FROM forward.task WHERE status IN ('failed', 'timeout_not_started', 'timeout_unknown')")
+        .fetch_one(storage.pool()).await.unwrap_or_default();
     let devices: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM forward.principal WHERE role = 'edge' AND purged_at IS NULL",
     )
@@ -874,21 +1140,14 @@ async fn admin_overview(
             "overview query failed",
         )
     })?;
-    let clients: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM forward.principal WHERE role = 'client' AND purged_at IS NULL",
-    )
-    .fetch_one(storage.pool())
-    .await
-    .unwrap_or_default();
     let hub = state.hub.lock().await;
     let connections = hub.connections.len();
-    let clients_online = hub.clients.len();
+    let online_devices = hub.edges.len();
     Ok(Json(json!({
-        "tasks": {"total": tasks},
-        "devices": {"total": devices},
-        "clients": {"total": clients, "online": clients_online},
-        "connections": {"total": connections},
-        "quota": {"tasks": tasks, "devices": devices, "connections": connections},
+        "tasks": {"total": tasks, "running": running, "failed": failed},
+        "devices": {"total": devices, "online": online_devices, "offline": devices.saturating_sub(online_devices as i64)},
+        "connections": {"active": connections, "total": connections},
+        "quota": {"devices_used": devices, "devices_max": serde_json::Value::Null, "warning": false},
     })))
 }
 
@@ -922,7 +1181,7 @@ async fn admin_tasks(
             "task count failed",
         )
     })?;
-    let rows = sqlx::query("SELECT task_id, principal_id, device_id, client_id, request_id, conn_id, action, status, input, result, outcome, error_code, exit_code, deadline_at, finished_at, created_at, updated_at FROM forward.task WHERE ($1::text IS NULL OR status = $1) AND ($2::timestamptz IS NULL OR (created_at, task_id) < ($2, $3)) ORDER BY created_at DESC, task_id DESC LIMIT $4")
+    let rows = sqlx::query("SELECT task_id, principal_id, device_id, client_id, request_id, conn_id, action, status, input, result, outcome, error_code, exit_code, deadline_at, finished_at, cancel_requested_at, dispatched_at, started_at, last_progress_at, created_at, updated_at FROM forward.task WHERE ($1::text IS NULL OR status = $1) AND ($2::timestamptz IS NULL OR (created_at, task_id) < ($2, $3)) ORDER BY created_at DESC, task_id DESC LIMIT $4")
         .bind(query.status.as_deref())
         .bind(cursor.as_ref().map(|cursor| cursor.created_at))
         .bind(cursor.as_ref().map(|cursor| cursor.id.as_str()))
@@ -950,7 +1209,12 @@ async fn admin_tasks(
                 "error_code": row.get::<Option<String>, _>("error_code"),
                 "exit_code": row.get::<Option<i32>, _>("exit_code"),
                 "deadline_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("deadline_at"),
+                "expires_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("deadline_at"),
                 "finished_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("finished_at"),
+                "cancel_requested_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("cancel_requested_at"),
+                "dispatched_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("dispatched_at"),
+                "started_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("started_at"),
+                "last_progress_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_progress_at"),
                 "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                 "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")
             })
@@ -999,23 +1263,23 @@ async fn admin_task_detail(
         .bind(&task_id).fetch_all(storage.pool()).await
         .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "task event lookup failed"))?
         .into_iter()
-        .map(|event| json!({"event_id": event.get::<String, _>("event_id"), "event_type": event.get::<String, _>("event_type"), "phase": event.get::<Option<String>, _>("phase"), "data": event.get::<serde_json::Value, _>("data_json"), "created_at": event.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}))
+        .map(|event| json!({"event_id": event.get::<String, _>("event_id"), "event_type": event.get::<String, _>("event_type"), "phase": event.get::<Option<String>, _>("phase"), "data": redact_sensitive_value(event.get::<serde_json::Value, _>("data_json")), "created_at": event.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}))
         .collect::<Vec<_>>();
     let outputs = sqlx::query("SELECT output_id, stream, content, sequence, size, created_at FROM forward.task_output WHERE task_id = $1 ORDER BY sequence, output_id")
         .bind(&task_id).fetch_all(storage.pool()).await
         .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "task output lookup failed"))?
         .into_iter()
-        .map(|output| json!({"output_id": output.get::<String, _>("output_id"), "stream": output.get::<String, _>("stream"), "content": output.get::<String, _>("content"), "sequence": output.get::<i64, _>("sequence"), "size": output.get::<i64, _>("size"), "created_at": output.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}))
+        .map(|output| json!({"output_id": output.get::<String, _>("output_id"), "stream": output.get::<String, _>("stream"), "content": redact_sensitive_value(json!(output.get::<String, _>("content"))), "sequence": output.get::<i64, _>("sequence"), "size": output.get::<i64, _>("size"), "created_at": output.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}))
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "task_id": row.get::<String, _>("task_id"), "principal_id": row.get::<String, _>("principal_id"),
         "request_id": row.get::<Option<String>, _>("request_id"), "client_id": row.get::<Option<String>, _>("client_id"),
         "device_id": row.get::<Option<String>, _>("device_id"), "conn_id": row.get::<Option<String>, _>("conn_id"),
-        "action": row.get::<String, _>("action"), "input": row.get::<serde_json::Value, _>("input"),
-        "params": row.get::<serde_json::Value, _>("input"),
+        "action": row.get::<String, _>("action"), "input": redact_sensitive_value(row.get::<serde_json::Value, _>("input")),
+        "params": redact_sensitive_value(row.get::<serde_json::Value, _>("input")),
         "status": row.get::<String, _>("status"), "outcome": row.get::<Option<String>, _>("outcome"),
-        "result": row.get::<Option<serde_json::Value>, _>("result"), "error_code": row.get::<Option<String>, _>("error_code"),
-        "error": row.get::<Option<serde_json::Value>, _>("error_json"), "error_json": row.get::<Option<serde_json::Value>, _>("error_json"), "exit_code": row.get::<Option<i32>, _>("exit_code"),
+        "result": row.get::<Option<serde_json::Value>, _>("result").map(redact_sensitive_value), "error_code": row.get::<Option<String>, _>("error_code"),
+        "error": row.get::<Option<serde_json::Value>, _>("error_json").map(redact_sensitive_value), "error_json": row.get::<Option<serde_json::Value>, _>("error_json").map(redact_sensitive_value), "exit_code": row.get::<Option<i32>, _>("exit_code"),
         "duration_ms": row.get::<Option<i32>, _>("duration_ms"), "deadline_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("deadline_at"),
         "cancel_requested_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("cancel_requested_at"),
         "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
@@ -1407,12 +1671,117 @@ async fn admin_kb(
                 json!({"documents": rows.into_iter().map(|row| json!({"path": row.get::<String, _>("center_id"), "title": row.get::<Option<String>, _>("title"), "version": row.get::<Option<String>, _>("version"), "updated_at": row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")})).collect::<Vec<_>>() }),
             ))
         }
+        "releases" => {
+            let rows = sqlx::query("SELECT release_id, version, summary, revision, created_at FROM knowledge.release ORDER BY created_at DESC LIMIT 200")
+                .fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release lookup failed"))?;
+            Ok(Json(
+                json!({"releases": rows.into_iter().map(|row| json!({"release_id": row.get::<String, _>("release_id"), "version": row.get::<Option<String>, _>("version"), "summary": row.get::<Option<String>, _>("summary"), "revision": row.get::<i64, _>("revision"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at")})).collect::<Vec<_>>() }),
+            ))
+        }
+        value if value.starts_with("releases/") => {
+            let release_path = value.trim_start_matches("releases/");
+            let (version, documents) = release_path
+                .split_once("/documents")
+                .unwrap_or((release_path, ""));
+            let release = sqlx::query("SELECT release_id, version, summary, revision, created_at FROM knowledge.release WHERE version = $1 OR release_id = $1")
+                .bind(version).fetch_optional(storage.pool()).await
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release lookup failed"))?;
+            let Some(release) = release else {
+                return Err(admin_error(
+                    StatusCode::NOT_FOUND,
+                    "E_NOT_FOUND",
+                    "knowledge release not found",
+                ));
+            };
+            if documents.is_empty() {
+                return Ok(Json(
+                    json!({"release_id": release.get::<String, _>("release_id"), "version": release.get::<Option<String>, _>("version"), "summary": release.get::<Option<String>, _>("summary"), "revision": release.get::<i64, _>("revision"), "created_at": release.get::<chrono::DateTime<chrono::Utc>, _>("created_at")}),
+                ));
+            }
+            let rows = sqlx::query("SELECT rf.path, b.content FROM knowledge.release_file rf LEFT JOIN knowledge.blob b ON b.blob_id = rf.blob_id WHERE rf.release_id = $1 ORDER BY rf.path")
+                .bind(release.get::<String, _>("release_id")).fetch_all(storage.pool()).await
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge release document lookup failed"))?;
+            Ok(Json(
+                json!({"release_id": release.get::<String, _>("release_id"), "version": release.get::<Option<String>, _>("version"), "documents": rows.into_iter().map(|row| json!({"path": row.get::<String, _>("path"), "content": row.get::<Option<Vec<u8>>, _>("content").map(|content| String::from_utf8_lossy(&content).to_string())})).collect::<Vec<_>>() }),
+            ))
+        }
         _ => Err(admin_error(
             StatusCode::NOT_FOUND,
             "E_NOT_FOUND",
             "knowledge admin path not found",
         )),
     }
+}
+
+async fn admin_kb_write(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+    Json(request): Json<AdminKbWriteRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "operator")?;
+    require_csrf(&auth, &headers)?;
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    if path == "draft/files" || path.starts_with("draft/files/") {
+        let file_path = request
+            .path
+            .clone()
+            .or_else(|| path.strip_prefix("draft/files/").map(str::to_owned))
+            .ok_or_else(|| {
+                admin_error(
+                    StatusCode::BAD_REQUEST,
+                    "E_INVALID_PARAMS",
+                    "path is required",
+                )
+            })?;
+        let content = request.content.clone().unwrap_or_default();
+        let node_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO knowledge.node (node_id, kind, name, title, content, metadata) VALUES ($1, 'document', $2, $2, $3, $4) ON CONFLICT (node_id) DO UPDATE SET content = EXCLUDED.content, updated_at = now()")
+            .bind(&node_id).bind(&file_path).bind(&content).bind(json!({"expected_revision": request.expected_revision})).execute(storage.pool()).await
+            .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge draft write failed"))?;
+        write_audit(
+            &storage,
+            Some(&auth.user_id),
+            "kb_draft_write",
+            "admin.kb.draft",
+            &file_path,
+            "succeeded",
+        )
+        .await;
+        return Ok(Json(
+            json!({"path": file_path, "content": content, "revision": request.expected_revision.unwrap_or(1) + 1}),
+        ));
+    }
+    if path == "submissions" {
+        let submission_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO knowledge.submission (submission_id, status, summary, payload, reviewed_by, review_comment) VALUES ($1, $2, $3, $4, $5, $6)")
+            .bind(&submission_id).bind(request.status.as_deref().unwrap_or("pending")).bind(request.path.as_deref()).bind(json!({"content": request.content})).bind(Some(&auth.user_id)).bind(request.comment.as_deref()).execute(storage.pool()).await
+            .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "knowledge submission write failed"))?;
+        write_audit(
+            &storage,
+            Some(&auth.user_id),
+            "kb_submission_create",
+            "admin.kb.submission",
+            &submission_id,
+            "succeeded",
+        )
+        .await;
+        return Ok(Json(
+            json!({"submission_id": submission_id, "status": request.status.unwrap_or_else(|| "pending".to_owned())}),
+        ));
+    }
+    Err(admin_error(
+        StatusCode::NOT_FOUND,
+        "E_NOT_FOUND",
+        "knowledge write path not found",
+    ))
 }
 
 async fn admin_create_client(
@@ -1447,7 +1816,7 @@ async fn admin_create_client(
     };
     let node_id = uuid::Uuid::new_v4().to_string();
     let principal_id = uuid::Uuid::new_v4().to_string();
-    let activation_code = format!("cgl_activate_{}", uuid::Uuid::new_v4());
+    let activation_code = format!("client_enroll-{}", uuid::Uuid::new_v4());
     let expires_at = chrono::Utc::now() + chrono::Duration::hours(ttl_hours);
     let metadata = json!({"activation_code_expires_at": expires_at, "activation_pending": true});
     sqlx::query("INSERT INTO forward.principal (principal_id, role, entity_id, name, secret_hash, metadata) VALUES ($1, 'client', $2, $3, $4, $5)")
@@ -1466,7 +1835,7 @@ async fn admin_create_client(
     Ok((
         StatusCode::CREATED,
         Json(
-            json!({"client": {"node_id": node_id, "name": request.name.trim(), "enabled": true, "expires_at": expires_at}, "activation_code": activation_code}),
+            json!({"client": {"node_id": node_id, "name": request.name.trim(), "enabled": true, "expires_at": expires_at}, "code": activation_code}),
         ),
     ))
 }
@@ -1474,7 +1843,7 @@ async fn admin_create_client(
 async fn client_enroll(
     State(state): State<AppState>,
     Json(request): Json<ClientEnrollRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     if request.activation_code.trim().is_empty() {
         return Err(admin_error(
             StatusCode::BAD_REQUEST,
@@ -1531,8 +1900,231 @@ async fn client_enroll(
         .bind(hash_secret(&client_token)).bind(metadata).bind(request.name.as_deref()).bind(row.get::<String, _>("principal_id"))
         .execute(storage.pool()).await
         .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "client enrollment failed"))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({"node_id": row.get::<String, _>("entity_id"), "client_token": client_token, "name": request.name.or_else(|| row.get::<Option<String>, _>("name"))}),
+        ),
+    ))
+}
+
+async fn admin_update_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(request): Json<UpdateClientRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "operator")?;
+    require_csrf(&auth, &headers)?;
+    if request.name.is_none() && request.enabled.is_none() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "name or enabled is required",
+        ));
+    }
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let row = sqlx::query("UPDATE forward.principal SET name = COALESCE($1, name), enabled = COALESCE($2, enabled) WHERE entity_id = $3 AND role = 'client' RETURNING entity_id, name, enabled, last_seen_at")
+        .bind(request.name.as_deref()).bind(request.enabled).bind(&node_id).fetch_optional(storage.pool()).await
+        .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "client update failed"))?;
+    let Some(row) = row else {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "client not found",
+        ));
+    };
+    write_audit(
+        &storage,
+        Some(&auth.user_id),
+        "client_update",
+        "admin.client",
+        &node_id,
+        "succeeded",
+    )
+    .await;
     Ok(Json(
-        json!({"node_id": row.get::<String, _>("entity_id"), "client_token": client_token, "name": request.name.or_else(|| row.get::<Option<String>, _>("name"))}),
+        json!({"client": {"node_id": row.get::<String, _>("entity_id"), "name": row.get::<Option<String>, _>("name"), "enabled": row.get::<bool, _>("enabled"), "last_seen_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_seen_at")}}),
+    ))
+}
+
+async fn admin_client_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "viewer")?;
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let row = sqlx::query("SELECT entity_id, principal_id, name, enabled, client_version, last_seen_at, created_at, purged_at FROM forward.principal WHERE entity_id = $1 AND role = 'client'")
+        .bind(&node_id).fetch_optional(storage.pool()).await
+        .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "client lookup failed"))?;
+    let Some(row) = row else {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "client not found",
+        ));
+    };
+    Ok(Json(
+        json!({"client": {"node_id": row.get::<String, _>("entity_id"), "principal_id": row.get::<String, _>("principal_id"), "name": row.get::<Option<String>, _>("name"), "enabled": row.get::<bool, _>("enabled"), "client_version": row.get::<Option<String>, _>("client_version"), "online": state.hub.lock().await.clients.contains_key(&node_id), "last_seen_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_seen_at"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"), "purged_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("purged_at")}}),
+    ))
+}
+
+async fn admin_delete_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "operator")?;
+    require_csrf(&auth, &headers)?;
+    if node_id == state.client_id {
+        return Err(admin_error(
+            StatusCode::CONFLICT,
+            "E_CONFLICT",
+            "cannot delete the configured Center client",
+        ));
+    }
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let updated = sqlx::query("UPDATE forward.principal SET enabled = false, purged_at = now(), purge_reason = 'admin_delete' WHERE entity_id = $1 AND role = 'client' AND purged_at IS NULL")
+        .bind(&node_id).execute(storage.pool()).await
+        .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "client delete failed"))?;
+    if updated.rows_affected() == 0 {
+        return Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "client not found",
+        ));
+    }
+    let mut hub = state.hub.lock().await;
+    hub.clients.remove(&node_id);
+    let sessions = hub
+        .session_entities
+        .iter()
+        .filter(|(_, entity)| *entity == &node_id)
+        .map(|(session, _)| session.clone())
+        .collect::<Vec<_>>();
+    for session in sessions {
+        hub.session_entities.remove(&session);
+        hub.sessions.remove(&session);
+    }
+    drop(hub);
+    write_audit(
+        &storage,
+        Some(&auth.user_id),
+        "client_delete",
+        "admin.client",
+        &node_id,
+        "succeeded",
+    )
+    .await;
+    Ok(Json(json!({"node_id": node_id, "deleted": true})))
+}
+
+async fn admin_edge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+    Query(query): Query<AdminListQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "viewer")?;
+    let Some(storage) = state.storage.as_ref() else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    match path.as_str() {
+        "devices" => admin_devices(State(state), headers, Query(query)).await,
+        "enroll-events" => {
+            let rows = sqlx::query("SELECT event_id, enroll_id, device_id, result, event_type, created_at FROM forward.edge_enroll_event ORDER BY created_at DESC LIMIT 200")
+                .fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "edge event query failed"))?;
+            Ok(Json(
+                json!({"events": rows.into_iter().map(|row| json!({"event_id": row.get::<String, _>("event_id"), "enroll_id": row.get::<Option<String>, _>("enroll_id"), "device_id": row.get::<Option<String>, _>("device_id"), "result": row.get::<Option<String>, _>("result"), "event_type": row.get::<Option<String>, _>("event_type"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at")})).collect::<Vec<_>>() }),
+            ))
+        }
+        "enroll-tokens" => {
+            let rows = sqlx::query("SELECT enroll_id, batch_label, enabled, max_uses, used_count, expires_at, created_at FROM forward.edge_enroll_token ORDER BY created_at DESC LIMIT 200")
+                .fetch_all(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "enroll token query failed"))?;
+            Ok(Json(
+                json!({"tokens": rows.into_iter().map(|row| json!({"enroll_id": row.get::<String, _>("enroll_id"), "batch": row.get::<Option<String>, _>("batch_label"), "enabled": row.get::<bool, _>("enabled"), "max_uses": row.get::<Option<i32>, _>("max_uses"), "used_count": row.get::<i32, _>("used_count"), "expires_at": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at"), "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at")})).collect::<Vec<_>>() }),
+            ))
+        }
+        _ => Err(admin_error(
+            StatusCode::NOT_FOUND,
+            "E_NOT_FOUND",
+            "edge admin path not found",
+        )),
+    }
+}
+
+async fn admin_create_enroll_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateEnrollTokenRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let auth = admin_auth(&state, &headers).await?;
+    require_role(&auth, "admin")?;
+    require_csrf(&auth, &headers)?;
+    if request.batch.trim().is_empty()
+        || !(1..=1_000_000).contains(&request.max_uses)
+        || !(1..=3650).contains(&request.expires_days)
+    {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "invalid enrollment token parameters",
+        ));
+    }
+    let Some(storage) = state.storage else {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_UNAVAILABLE",
+            "storage is unavailable",
+        ));
+    };
+    let enroll_id = uuid::Uuid::new_v4().to_string();
+    let token = format!("edge_enroll-{}", uuid::Uuid::new_v4());
+    let expires_at = chrono::Utc::now() + chrono::Duration::days(request.expires_days);
+    sqlx::query("INSERT INTO forward.edge_enroll_token (enroll_id, token_hash, batch_label, max_uses, expires_at) VALUES ($1, $2, $3, $4, $5)")
+        .bind(&enroll_id).bind(hash_secret(&token)).bind(request.batch.trim()).bind(request.max_uses).bind(expires_at).execute(storage.pool()).await
+        .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "enrollment token creation failed"))?;
+    write_audit(
+        &storage,
+        Some(&auth.user_id),
+        "edge_enroll_token_create",
+        "admin.edge.enroll_token",
+        &enroll_id,
+        "succeeded",
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({"enroll_id": enroll_id, "batch": request.batch.trim(), "token": token, "max_uses": request.max_uses, "expires_at": expires_at}),
+        ),
     ))
 }
 
@@ -1617,7 +2209,6 @@ async fn admin_audit(
     Query(query): Query<AdminListQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let auth = admin_auth(&state, &headers).await?;
-    require_role(&auth, "admin")?;
     let Some(storage) = state.storage else {
         return Err(admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1625,6 +2216,22 @@ async fn admin_audit(
             "storage is unavailable",
         ));
     };
+    if auth.role != "admin" {
+        write_audit(
+            &storage,
+            Some(&auth.user_id),
+            "audit_query",
+            "admin.audit",
+            "",
+            "forbidden",
+        )
+        .await;
+        return Err(admin_error(
+            StatusCode::FORBIDDEN,
+            "E_AUTH_FORBIDDEN",
+            "insufficient admin role",
+        ));
+    }
     let limit = list_limit(query.limit)?;
     let cursor = parse_cursor(query.cursor.as_deref())?;
     if query.action.as_deref().is_some_and(str::is_empty)
@@ -1634,6 +2241,17 @@ async fn admin_audit(
             StatusCode::BAD_REQUEST,
             "E_INVALID_PARAMS",
             "audit filter cannot be empty",
+        ));
+    }
+    if query
+        .result
+        .as_deref()
+        .is_some_and(|result| !["ok", "error", "succeeded", "rejected"].contains(&result))
+    {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "E_INVALID_PARAMS",
+            "invalid audit result",
         ));
     }
     let total: i64 = sqlx::query_scalar("SELECT count(*) FROM admin.audit WHERE ($1::text IS NULL OR action = $1 OR ($1 = 'admin.login' AND action IN ('login_succeeded', 'login_failed')) OR ($1 = 'admin.task.cancel' AND action = 'task_cancel') OR ($1 = 'admin.connection.close' AND action = 'connection_close')) AND ($2::text IS NULL OR result = $2)")
@@ -1659,7 +2277,7 @@ async fn admin_audit(
             Some(value) => value,
             None => "",
         };
-        json!({"audit_id": row.get::<String, _>("audit_id"), "user_id": row.get::<Option<String>, _>("user_id"), "actor_type": row.get::<Option<String>, _>("actor_type"), "actor_id": row.get::<Option<String>, _>("actor_id"), "action": action, "resource_type": row.get::<Option<String>, _>("resource_type"), "resource_id": row.get::<Option<String>, _>("resource_id"), "request_id": row.get::<Option<String>, _>("request_id"), "source_ip": row.get::<Option<String>, _>("ip"), "result": row.get::<Option<String>, _>("result"), "error_code": row.get::<Option<String>, _>("error_code"), "detail": detail, "metadata": metadata, "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at")})
+        json!({"audit_id": row.get::<String, _>("audit_id"), "user_id": row.get::<Option<String>, _>("user_id"), "actor_type": row.get::<Option<String>, _>("actor_type"), "actor_id": row.get::<Option<String>, _>("actor_id"), "action": action, "resource_type": row.get::<Option<String>, _>("resource_type"), "resource_id": row.get::<Option<String>, _>("resource_id"), "target": row.get::<Option<String>, _>("resource_id"), "request_id": row.get::<Option<String>, _>("request_id"), "source_ip": row.get::<Option<String>, _>("ip"), "result": row.get::<Option<String>, _>("result"), "error_code": row.get::<Option<String>, _>("error_code"), "reason": detail.get("reason").cloned().unwrap_or_else(|| json!(row.get::<Option<String>, _>("result"))), "detail": detail, "metadata": metadata, "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at")})
     }).collect::<Vec<_>>();
     let next_cursor = has_next.then(|| {
         entries.last().and_then(|entry| {
@@ -2294,11 +2912,18 @@ async fn write_audit(
         "token_create" => "admin.token.create",
         "token_revoke" => "admin.token.revoke",
         "client_create" => "admin.client.create",
+        "audit_query" => "admin.audit.query",
         value => value,
     };
-    let detail = json!({"operation": operation});
-    let _ = sqlx::query("INSERT INTO admin.audit (audit_id, user_id, actor_type, actor_id, action, resource_type, resource_id, result, operation, resource, detail_json, metadata) VALUES ($1, $2, 'admin', $2, $3, $4, $5, $6, $7, $4, $8, $8)")
-        .bind(uuid::Uuid::new_v4().to_string()).bind(user_id).bind(action).bind(resource).bind(resource_id).bind(result).bind(operation).bind(detail).execute(storage.pool()).await;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let stored_result = match result {
+        "succeeded" => "ok",
+        "rejected" | "forbidden" => "error",
+        value => value,
+    };
+    let detail = json!({"operation": operation, "target": resource_id, "reason": stored_result, "request_id": request_id});
+    let _ = sqlx::query("INSERT INTO admin.audit (audit_id, user_id, actor_type, actor_id, action, resource_type, resource_id, request_id, result, operation, resource, detail_json, metadata) VALUES ($1, $2, 'admin', $2, $3, $4, $5, $6, $7, $8, $4, $9, $9)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(user_id).bind(action).bind(resource).bind(resource_id).bind(&request_id).bind(stored_result).bind(operation).bind(detail).execute(storage.pool()).await;
 }
 
 async fn broadcast_peers(state: &AppState) {
@@ -2639,20 +3264,26 @@ async fn enroll(
             "token and device_name are required",
         ));
     }
+    let Some(storage) = state.storage.clone() else {
+        return Err(service_unavailable("storage is unavailable"));
+    };
+    let mut enroll_id = uuid::Uuid::new_v4().to_string();
     if state.enrollment_token.as_deref() != Some(request.token.as_str()) {
-        return Err(admin_error(
-            StatusCode::UNAUTHORIZED,
-            "E_AUTH_UNAUTHORIZED",
-            "enrollment token rejected",
-        ));
+        let row = sqlx::query("UPDATE forward.edge_enroll_token SET used_count = used_count + 1 WHERE token_hash = $1 AND enabled = true AND (expires_at IS NULL OR expires_at > now()) AND (max_uses IS NULL OR used_count < max_uses) RETURNING enroll_id")
+            .bind(hash_secret(request.token.trim())).fetch_optional(storage.pool()).await
+            .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "enrollment token lookup failed"))?;
+        let Some(row) = row else {
+            return Err(admin_error(
+                StatusCode::UNAUTHORIZED,
+                "E_AUTH_UNAUTHORIZED",
+                "enrollment token rejected",
+            ));
+        };
+        enroll_id = row.get("enroll_id");
     }
     let device_secret = uuid::Uuid::new_v4().to_string();
     let local_password = format!("{:06}", uuid::Uuid::new_v4().as_u128() % 1_000_000);
     let device_id = uuid::Uuid::new_v4().to_string();
-    let Some(storage) = state.storage else {
-        return Err(service_unavailable("storage is unavailable"));
-    };
-    let enroll_id = uuid::Uuid::new_v4().to_string();
     let insert = sqlx::query("INSERT INTO forward.principal (principal_id, role, entity_id, device_code, name, secret_hash, metadata) VALUES ($1, 'edge', $2, $3, $3, $4, $5)")
         .bind(&device_id)
         .bind(&device_id)
@@ -2815,7 +3446,7 @@ fn storage_error(error: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
 
 fn router(state: AppState) -> Router {
     Router::new()
-        .route("/admin", get(admin_html))
+        .route("/admin", get(admin_root))
         .route("/admin/login", get(admin_login_page).post(admin_login_form))
         .route("/admin/{*path}", get(admin_page))
         .route("/healthz", get(healthz))
@@ -2864,8 +3495,8 @@ fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/kb/{*path}",
             get(admin_kb)
-                .post(admin_unavailable)
-                .put(admin_unavailable)
+                .post(admin_kb_write)
+                .put(admin_kb_write)
                 .delete(admin_unavailable),
         )
         .route(
@@ -2873,11 +3504,21 @@ fn router(state: AppState) -> Router {
             get(admin_clients).post(admin_create_client),
         )
         .route(
+            "/api/v1/admin/clients/{node_id}",
+            get(admin_client_detail)
+                .put(admin_update_client)
+                .delete(admin_delete_client),
+        )
+        .route(
             "/api/v1/admin/edge/{*path}",
-            get(admin_unavailable)
+            get(admin_edge)
                 .post(admin_unavailable)
                 .put(admin_unavailable)
                 .delete(admin_unavailable),
+        )
+        .route(
+            "/api/v1/admin/edge/enroll-tokens",
+            post(admin_create_enroll_token),
         )
         .route("/api/v1/client/enroll", post(client_enroll))
         .route("/api/v1/kb/snapshot", get(snapshot).post(snapshot))
@@ -3073,8 +3714,8 @@ mod tests {
             "nested": {"password": "hidden", "reason": "kept"},
         }));
         assert_eq!(value["safe"], "kept");
-        assert!(value.get("api_token").is_none());
+        assert_eq!(value["api_token"], "******");
         assert_eq!(value["nested"]["reason"], "kept");
-        assert!(value["nested"].get("password").is_none());
+        assert_eq!(value["nested"]["password"], "******");
     }
 }

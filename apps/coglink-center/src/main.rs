@@ -66,7 +66,6 @@ struct AppState {
     client_id: String,
     client_secret: String,
     outbox_inflight: Arc<Mutex<HashMap<i64, bool>>>,
-    login_attempts: Arc<Mutex<HashMap<String, LoginWindow>>>,
     session_secret: String,
 }
 
@@ -99,12 +98,6 @@ struct CreateTokenRequest {
     scopes: Vec<String>,
     #[serde(default)]
     ttl_days: Option<i64>,
-}
-
-#[derive(Debug, Clone)]
-struct LoginWindow {
-    failures: u32,
-    first_failure: chrono::DateTime<chrono::Utc>,
 }
 
 fn admin_error(
@@ -322,18 +315,14 @@ async fn admin_login(
             "credential length is invalid",
         ));
     }
-    {
-        let attempts = state.login_attempts.lock().await;
-        if let Some(window) = attempts.get(&key)
-            && window.first_failure + chrono::Duration::minutes(5) > chrono::Utc::now()
-            && window.failures >= 5
-        {
-            return Err(admin_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "E_RATE_LIMITED",
-                "too many failed login attempts",
-            ));
-        }
+    let locked: Option<bool> = sqlx::query_scalar("SELECT locked_until IS NOT NULL AND locked_until > now() FROM admin.login_lock WHERE email = $1")
+        .bind(&key).fetch_optional(storage.pool()).await.map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", "login lock lookup failed"))?;
+    if locked.unwrap_or(false) {
+        return Err(admin_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "E_RATE_LIMITED",
+            "too many failed login attempts",
+        ));
     }
     let row = sqlx::query(
         "SELECT user_id, password_hash, role, disabled FROM admin.user WHERE email = $1",
@@ -366,7 +355,17 @@ async fn admin_login(
             "invalid credentials",
         ));
     }
-    state.login_attempts.lock().await.remove(&key);
+    sqlx::query("DELETE FROM admin.login_lock WHERE email = $1")
+        .bind(&key)
+        .execute(storage.pool())
+        .await
+        .map_err(|_| {
+            admin_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "E_STORAGE",
+                "login lock reset failed",
+            )
+        })?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let csrf = uuid::Uuid::new_v4().to_string();
     let csrf_hash = hash_secret(&csrf);
@@ -433,18 +432,9 @@ async fn admin_login(
 }
 
 async fn record_login_failure(state: &AppState, key: &str) {
-    let mut attempts = state.login_attempts.lock().await;
-    let now = chrono::Utc::now();
-    let window = attempts.entry(key.to_owned()).or_insert(LoginWindow {
-        failures: 0,
-        first_failure: now,
-    });
-    if window.first_failure + chrono::Duration::minutes(5) <= now {
-        window.failures = 0;
-        window.first_failure = now;
-    }
-    window.failures += 1;
     if let Some(storage) = &state.storage {
+        let _ = sqlx::query("INSERT INTO admin.login_lock (email, failures, first_failure_at, locked_until, updated_at) VALUES ($1, 1, now(), NULL, now()) ON CONFLICT (email) DO UPDATE SET failures = CASE WHEN admin.login_lock.first_failure_at + interval '5 minutes' <= now() THEN 1 ELSE admin.login_lock.failures + 1 END, first_failure_at = CASE WHEN admin.login_lock.first_failure_at + interval '5 minutes' <= now() THEN now() ELSE admin.login_lock.first_failure_at END, locked_until = CASE WHEN (CASE WHEN admin.login_lock.first_failure_at + interval '5 minutes' <= now() THEN 1 ELSE admin.login_lock.failures + 1 END) >= 5 THEN now() + interval '5 minutes' ELSE admin.login_lock.locked_until END, updated_at = now()")
+            .bind(key).execute(storage.pool()).await;
         write_audit(
             storage,
             None,
@@ -1987,7 +1977,6 @@ async fn main() {
         client_id: center.security.client_id,
         client_secret: center.security.client_secret,
         outbox_inflight: Arc::new(Mutex::new(HashMap::new())),
-        login_attempts: Arc::new(Mutex::new(HashMap::new())),
         session_secret: center.security.session_secret,
     };
     start_outbox_worker(state.clone());
